@@ -44,7 +44,7 @@ use background::TaskKind;
 
 const BIN_WIDTH: f32 = 250.0;
 /// Below this width (half of a split Canopy window) the toolbar folds its text buttons into icons.
-const NARROW: f32 = 780.0;
+const NARROW: f32 = 850.0;
 const SHAPES: [(&str, u32, u32); 3] = [
     ("16:9", 1920, 1080),
     ("9:16", 1080, 1920),
@@ -1693,12 +1693,14 @@ impl StreamCuts {
 
     fn toolbar(&mut self, ui: &mut Ui) {
         let narrow = ui.available_width() < NARROW;
+        // In the smallest panes the name gives way to the buttons.
+        let name_width = if narrow { (ui.available_width() - 360.0).clamp(40.0, 130.0) } else { 220.0 };
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             let name = ui.add(
                 egui::TextEdit::singleline(&mut self.project.name)
                     .font(font::bold(15.0))
-                    .desired_width(if narrow { 130.0 } else { 220.0 })
+                    .desired_width(name_width)
                     .margin(vec2(8.0, 6.0)),
             );
             if name.changed() {
