@@ -705,11 +705,19 @@ fn render(
     Ok(())
 }
 
-/// Gets `folder` ready for one FFmpeg run of `project`: the filter graph in a file (a timeline of a hundred-odd clips
-/// makes a graph longer than Windows lets a command line be) and, for a picture, the captions with their font and the
-/// templates' frames.
+/// Gets `folder` ready for one FFmpeg run of `project`: SVGs drawn as pictures FFmpeg can read, the filter graph in a
+/// file (a timeline of a hundred-odd clips makes a graph longer than Windows lets a command line be) and, for a
+/// picture, the captions with their font and the templates' frames.
 fn prepare(project: &Project, mut args: Vec<String>, folder: &Path, picture: bool) -> Result<Vec<String>, String> {
     std::fs::create_dir_all(folder).map_err(|e| format!("Couldn't get the export ready ({e})."))?;
+    for at in 1..args.len() {
+        let file = Path::new(&args[at]);
+        if args[at - 1] == "-i" && crate::svg::is_svg(file) {
+            let name = file.file_name().unwrap_or_default().to_string_lossy();
+            let drawn = crate::svg::drawn(file).map_err(|e| format!("{name} couldn't be drawn: {e}"))?;
+            args[at] = drawn.to_string_lossy().into_owned();
+        }
+    }
     if let Some(at) = args.iter().position(|a| a == "-filter_complex") {
         let graph = folder.join("graph.txt");
         std::fs::write(&graph, &args[at + 1]).map_err(|e| format!("Couldn't get the export ready ({e})."))?;
@@ -1129,6 +1137,68 @@ mod tests {
         let at = |x: usize| &out[(90 * 320 + x) * 3..(90 * 320 + x) * 3 + 3];
         assert!(at(60)[0] > 200 && at(60)[1] < 60, "the red video shows through: {:?}", at(60));
         assert!(at(260)[1] > 200 && at(260)[0] < 60, "the picture's green: {:?}", at(260));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// FFmpeg here can't draw SVGs, so one on the timeline stopped the whole export.
+    #[test]
+    fn an_svg_shows_over_the_video_under_it() {
+        let dir = std::env::temp_dir().join(format!("streamcuts-svg-export-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let clip = dir.join("red.mp4");
+        assert!(command(&ffmpeg())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "color=c=red:s=320x180:r=30:d=8", "-pix_fmt", "yuv420p"])
+            .arg(&clip)
+            .status()
+            .unwrap()
+            .success());
+        // The frame's shape: nothing on its left half, solid green on its right.
+        let picture = dir.join("half 100%.svg");
+        std::fs::write(
+            &picture,
+            "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 18'><rect x='16' width='16' height='18' fill='#00ff00'/></svg>",
+        )
+        .unwrap();
+        let mut project = Project::new("SVG");
+        (project.width, project.height) = (320, 180);
+        let video = project.add_media(crate::ffmpeg::probe(&clip).unwrap());
+        let svg = project.add_media(crate::ffmpeg::probe(&picture).unwrap());
+        project.place(&video, None, 0.0).unwrap();
+        let top = project.add_track(TrackKind::Video);
+        let still = project.place(&svg, Some(top), 0.0).unwrap();
+        assert_eq!(project.clip(&still).unwrap().duration, crate::project::STILL_SECONDS);
+        // Pulled longer, as any picture can be.
+        assert!(project.trim_end(&still, 7.0));
+        let output = dir.join("out.mp4");
+        let run = start(&project, &output, egui::Context::default()).unwrap();
+        assert_eq!(run.result.recv().unwrap(), Ok(()));
+        let frame = |at: &str| {
+            command(&ffmpeg())
+                .args(["-v", "error", "-ss", at, "-i"])
+                .arg(&output)
+                .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+                .output()
+                .unwrap()
+                .stdout
+        };
+        let at = |frame: &[u8], x: usize| frame[(90 * 320 + x) * 3..(90 * 320 + x) * 3 + 3].to_vec();
+        for time in ["1", "6.5"] {
+            let shown = frame(time);
+            let (left, right) = (at(&shown, 60), at(&shown, 260));
+            assert!(left[0] > 200 && left[1] < 60, "{time} s: the red video shows through: {left:?}");
+            assert!(right[1] > 200 && right[0] < 60, "{time} s: the SVG's green: {right:?}");
+        }
+        let after = at(&frame("7.5"), 260);
+        assert!(after[0] > 200 && after[1] < 60, "only for as long as its clip: {after:?}");
+        // One that can't be drawn says which, and leaves no broken video behind.
+        let drawing = crate::svg::drawn(&picture).unwrap().into_owned();
+        std::fs::write(&picture, "<svg").unwrap();
+        let broken = dir.join("broken.mp4");
+        let run = start(&project, &broken, egui::Context::default()).unwrap();
+        let error = run.result.recv().unwrap().unwrap_err();
+        assert!(error.starts_with("half 100%.svg couldn't be drawn: Invalid SVG"), "{error}");
+        assert!(!broken.exists());
+        let _ = std::fs::remove_file(drawing);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -1,13 +1,14 @@
 //! FFmpeg and FFprobe run as child processes: StreamCuts probes, decodes and exports through them, with nothing linked.
 
 use crate::project::{BLUR_THROUGH, Framing, Media, MediaKind, Picture, Transition, new_id};
+use crate::svg;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, OnceLock};
 
-const IMAGE_EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "webp", "gif", "bmp"];
+const IMAGE_EXTENSIONS: [&str; 7] = ["png", "jpg", "jpeg", "webp", "gif", "bmp", "svg"];
 
 fn find(name: &str, env: &str) -> PathBuf {
     if let Some(path) = std::env::var_os(env)
@@ -126,6 +127,14 @@ pub fn gif_loop(path: &Path) -> Option<(f64, f64)> {
     (frames > 1 && duration > 0.0).then(|| (duration, frame_rate(stream)))
 }
 
+/// A picture's size (for an SVG, the size it's drawn at).
+pub fn picture_size(path: &Path) -> Result<(u32, u32), String> {
+    if svg::is_svg(path) {
+        return svg::size(path);
+    }
+    image::image_dimensions(path).map_err(|e| e.to_string())
+}
+
 /// Reads what a media file holds (length, size, sound) into a [`Media`] the project can use.
 pub fn probe(path: &Path) -> Result<Media, String> {
     let name = path
@@ -134,7 +143,7 @@ pub fn probe(path: &Path) -> Result<Media, String> {
         .unwrap_or_default();
     if is_image(path) {
         let (width, height) =
-            image::image_dimensions(path).map_err(|e| format!("{name} couldn't be read: {e}"))?;
+            picture_size(path).map_err(|e| format!("{name} couldn't be read: {e}"))?;
         // An animated GIF keeps the length of one play-through: its clips loop it (`Media::loop_length`).
         let (duration, frame_rate) = if is_gif(path) {
             gif_loop(path).unwrap_or_default()
@@ -693,6 +702,8 @@ pub fn still(
     height: u32,
     picture: Picture,
 ) -> Result<Frame, String> {
+    let drawn = svg::drawn(path)?;
+    let path = drawn.as_ref();
     // Pictures are read directly unless they have a color grade, which FFmpeg applies exactly as exports do. Past its
     // first frame a GIF is an animation, and FFmpeg finds the frame.
     if is_image(path)
@@ -1000,6 +1011,40 @@ impl SoundStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// FFmpeg here can't draw SVGs: it takes one for a video of no length and no size.
+    #[test]
+    fn an_svg_is_a_picture() {
+        let dir = std::env::temp_dir().join(format!("streamcuts-svg-probe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("half.svg");
+        // The frame's shape: nothing on its left half, solid green on its right.
+        std::fs::write(
+            &path,
+            "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 18'><rect x='16' width='16' height='18' fill='#00ff00'/></svg>",
+        )
+        .unwrap();
+        let media = probe(&path).unwrap();
+        assert_eq!((media.kind, media.width, media.height), (MediaKind::Image, 3840, 2160));
+        assert_eq!((media.duration, media.has_audio, media.name.as_str()), (0.0, false, "half.svg"));
+        let pixel = |frame: &Frame, x: usize| frame.rgba[(90 * 320 + x) * 4..][..4].to_vec();
+        let frame = still(&path, 0.0, 320, 180, Picture::default()).unwrap();
+        assert_eq!(pixel(&frame, 60)[3], 0, "its empty half is see-through");
+        assert_eq!(pixel(&frame, 260), [0, 255, 0, 255]);
+        // With a color change FFmpeg draws it, as exports do.
+        let mut gray = Picture::default();
+        gray.grade.saturation = 0.0;
+        let frame = still(&path, 0.0, 320, 180, gray).unwrap();
+        let [r, g, b, _] = pixel(&frame, 260)[..] else { panic!() };
+        assert!(g > 60 && r.abs_diff(g) < 12 && b.abs_diff(g) < 12, "gray: {r} {g} {b}");
+        assert_eq!(thumbnail(&path, 0.0).unwrap().size, [192, 108]);
+        // One that isn't an SVG inside says which file it is.
+        let drawing = svg::drawn(&path).unwrap().into_owned();
+        std::fs::write(&path, "not an svg").unwrap();
+        assert!(probe(&path).unwrap_err().starts_with("half.svg couldn't be read: Invalid SVG"));
+        let _ = std::fs::remove_file(drawing);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn big_speed_changes_chain_atempo() {

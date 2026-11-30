@@ -1787,6 +1787,39 @@ impl Project {
         id
     }
 
+    /// Makes media that was saved as something else the picture it is: before StreamCuts could draw SVGs, it took them
+    /// for videos of no length. Their clips were slivers, as short as clips go; each now shows for as long as a newly
+    /// placed picture does, or until the next clip. Returns whether it changed.
+    pub fn make_picture(&mut self, media_id: &str, width: u32, height: u32) -> bool {
+        let Some(media) = self
+            .media
+            .iter_mut()
+            .find(|m| m.id == media_id && m.kind != MediaKind::Image)
+        else {
+            return false;
+        };
+        media.kind = MediaKind::Image;
+        (media.width, media.height) = (width, height);
+        (media.duration, media.frame_rate, media.has_audio) = (0.0, 0.0, false);
+        let mut slivers = Vec::new();
+        for clip in self
+            .tracks
+            .iter_mut()
+            .flat_map(|track| &mut track.clips)
+            .filter(|c| c.media_id == media_id)
+        {
+            // A picture is the same all the way through, and plays at no speed.
+            (clip.source_in, clip.speed) = (0.0, 1.0);
+            if clip.duration < MIN_CLIP + 1e-6 {
+                slivers.push((clip.id.clone(), clip.start + STILL_SECONDS));
+            }
+        }
+        for (id, end) in slivers {
+            self.trim_end_alone(&id, end);
+        }
+        true
+    }
+
     /// The track kind a medium's clips go on.
     pub fn track_kind_for(kind: MediaKind) -> TrackKind {
         if kind == MediaKind::Audio {
@@ -4515,6 +4548,41 @@ mod tests {
         let clip = project.place(&video, None, 0.0).unwrap();
         assert!(project.remove_range(1.0 / 30.0, 4.0));
         try_all(&project, &clip, "a frame left by a cut");
+    }
+
+    /// An SVG in a project from before StreamCuts could draw them: a video of no length, in clips of 0.1 s.
+    #[test]
+    fn an_svg_saved_as_a_video_becomes_a_picture() {
+        let (mut project, video) = project_with(10.0);
+        let svg = project.add_media(Media {
+            path: PathBuf::from("C:/m/logo.svg"),
+            width: 0,
+            height: 0,
+            has_audio: false,
+            frame_rate: 25.0,
+            ..media(MediaKind::Video, 0.0)
+        });
+        let free = project.place(&svg, Some(0), 0.0).unwrap();
+        let next = project.place(&svg, Some(0), 20.0).unwrap();
+        project.place(&video, Some(0), 22.0).unwrap();
+        // Slowed down to make it last longer, as someone might have tried.
+        let slowed = project.place(&svg, Some(0), 40.0).unwrap();
+        project.set_speed(&slowed, 0.1);
+        assert_eq!(project.clip(&free).unwrap().duration, MIN_CLIP);
+
+        assert!(project.make_picture(&svg, 2160, 1296));
+        let media = project.media(&svg).unwrap();
+        assert_eq!((media.kind, media.width, media.height), (MediaKind::Image, 2160, 1296));
+        assert_eq!((media.duration, media.frame_rate, media.has_audio), (0.0, 0.0, false));
+        assert_eq!(project.clip(&free).unwrap().duration, STILL_SECONDS);
+        assert_eq!(project.clip(&next).unwrap().end(), 22.0, "up to the next clip, not into it");
+        let slowed = project.clip(&slowed).unwrap().clone();
+        assert_eq!((slowed.speed, slowed.duration), (1.0, 1.0), "keeps the length it was given");
+        // Like any picture, it can now be as long as you like.
+        assert!(project.trim_end(&free, 15.0));
+        assert_eq!(project.clip(&free).unwrap().end(), 15.0);
+        // Only once, and never anything that's a picture already.
+        assert!(!project.make_picture(&svg, 1, 1));
     }
 
     #[test]

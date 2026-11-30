@@ -391,7 +391,13 @@ impl StreamCuts {
                         path: media.path.clone(),
                     });
                 }
-                if media.kind == MediaKind::Video {
+                // SVGs added before StreamCuts could draw them were saved as videos of no length.
+                if media.kind != MediaKind::Image && crate::svg::is_svg(&media.path) {
+                    self.worker.send(Job::Svg {
+                        media_id: media.id.clone(),
+                        path: media.path.clone(),
+                    });
+                } else if media.kind == MediaKind::Video {
                     self.worker.send(Job::Filmstrip {
                         media_id: media.id.clone(),
                         path: media.path.clone(),
@@ -480,6 +486,16 @@ impl StreamCuts {
                     }
                 }
                 Done::Looped(_, None) => {}
+                Done::Svg(id, Ok((width, height))) => {
+                    if self.project.make_picture(&id, width, height) {
+                        if let Some(media) = self.project.media(&id) {
+                            self.toasts.push(format!("Fixed {}: it shows as a picture now", media.name));
+                        }
+                        self.reset_preview();
+                        self.edited();
+                    }
+                }
+                Done::Svg(_, Err(_)) => {}
                 Done::Thumbnail(id, Ok(frame)) => {
                     let texture = Self::texture(ctx, &format!("thumb-{id}"), &frame);
                     self.looks.thumbnails.insert(id, texture);
@@ -817,7 +833,7 @@ impl StreamCuts {
                 "Video, pictures and sound",
                 &[
                     "mp4", "mov", "mkv", "webm", "avi", "m4v", "png", "jpg", "jpeg", "webp", "gif",
-                    "mp3", "wav", "m4a", "aac", "flac", "ogg",
+                    "svg", "mp3", "wav", "m4a", "aac", "flac", "ogg",
                 ],
             )
             .pick_files()
@@ -1975,7 +1991,7 @@ impl StreamCuts {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or(target.name.clone());
             if target.kind == MediaKind::Image {
-                if let Ok((w, h)) = image::image_dimensions(&path) {
+                if let Ok((w, h)) = crate::ffmpeg::picture_size(&path) {
                     (target.width, target.height) = (w, h);
                 }
             }
@@ -4654,6 +4670,57 @@ mod keyboard_tests {
         app.timeline.selection = vec![first.clone()];
         frame(&mut app, &ctx, &mut host, key(Key::Delete, Modifiers::NONE));
         assert!(app.project.clip(&first).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A project saved before StreamCuts could draw SVGs is put right as it opens, and saved that way.
+    #[test]
+    fn opening_an_old_project_makes_its_svgs_pictures() {
+        let dir = std::env::temp_dir().join(format!("streamcuts-old-svg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let place = Place {
+            space: None,
+            projects_dir: dir.join("projects"),
+            data_dir: dir.join("data"),
+            exports_dir: dir.join("exports"),
+        };
+        let logo = dir.join("logo.svg");
+        std::fs::write(&logo, "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 10'><rect width='20' height='10'/></svg>").unwrap();
+        let mut project = Project::new("Old");
+        let media = project.add_media(Media {
+            id: "logo".into(),
+            path: logo.clone(),
+            name: "logo.svg".into(),
+            kind: MediaKind::Video,
+            duration: 0.0,
+            width: 0,
+            height: 0,
+            has_audio: false,
+            frame_rate: 25.0,
+            attributes: Attributes::default(),
+        });
+        let clip = project.place(&media, None, 0.0).unwrap();
+        assert_eq!(project.clip(&clip).unwrap().duration, crate::project::MIN_CLIP);
+        storage::save(&place.projects_dir, &mut project).unwrap();
+
+        let ctx = egui::Context::default();
+        let mut app = StreamCuts::new(place.clone(), &ctx);
+        let mut host = TestHost(Vec::new());
+        let until = Instant::now() + Duration::from_secs(20);
+        while app.project.media[0].kind != MediaKind::Image && Instant::now() < until {
+            frame(&mut app, &ctx, &mut host, Vec::new());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let media = &app.project.media[0];
+        assert_eq!((media.kind, media.width, media.height), (MediaKind::Image, 3840, 1920));
+        assert_eq!(app.project.clip(&clip).unwrap().duration, crate::project::STILL_SECONDS);
+        assert_eq!(host.0, ["Fixed logo.svg: it shows as a picture now"]);
+        app.save().unwrap();
+        let saved = storage::load(&storage::find(&place.projects_dir, &app.project.id).unwrap()).unwrap();
+        assert_eq!((saved.media[0].kind, saved.media[0].path.clone()), (MediaKind::Image, logo.clone()));
+        if let Ok(drawing) = crate::svg::drawn(&logo) {
+            let _ = std::fs::remove_file(drawing);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

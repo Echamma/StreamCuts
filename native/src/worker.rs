@@ -29,6 +29,11 @@ pub enum Job {
         media_id: String,
         path: PathBuf,
     },
+    /// The size of an SVG that was saved as a video, before StreamCuts could draw them.
+    Svg {
+        media_id: String,
+        path: PathBuf,
+    },
     Thumbnail {
         media_id: String,
         path: PathBuf,
@@ -105,6 +110,7 @@ pub enum Done {
     Probed(PathBuf, Result<Media, String>),
     /// A GIF's loop length and frame rate; `None` when it's a still.
     Looped(String, Option<(f64, f64)>),
+    Svg(String, Result<(u32, u32), String>),
     Thumbnail(String, Result<Frame, String>),
     Still(StillKey, Result<Frame, String>),
     Waveform(String, Result<Waveform, String>),
@@ -206,6 +212,9 @@ impl Worker {
                         Job::Probe(path) => Done::Probed(path.clone(), ffmpeg::probe(&path)),
                         Job::Loop { media_id, path } => {
                             Done::Looped(media_id, ffmpeg::gif_loop(&path))
+                        }
+                        Job::Svg { media_id, path } => {
+                            Done::Svg(media_id, ffmpeg::picture_size(&path))
                         }
                         Job::Thumbnail { media_id, path, at } => {
                             Done::Thumbnail(media_id, ffmpeg::thumbnail(&path, at))
