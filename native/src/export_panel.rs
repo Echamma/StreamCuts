@@ -114,7 +114,7 @@ impl StreamCuts {
                     ui.add(egui::Label::new(canopy_ui::muted(format!("Into {folder}, one after another. You can keep working meanwhile."))).wrap());
                     ui.add_space(8.0);
                     let room = (pane.height() - 16.0 - rest).max(100.0);
-                    let list = egui::ScrollArea::vertical().max_height(room).show(ui, |ui| {
+                    let list = egui::ScrollArea::vertical().min_scrolled_height(room).max_height(room).show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 4.0;
                         self.export_choices(ui, &mut save, &mut forget);
                         if !self.queue.is_empty() {
@@ -127,7 +127,8 @@ impl StreamCuts {
                             }
                         }
                     });
-                    list_height = list.inner_rect.height();
+                    // What it takes up: `inner_rect` is never under the least height, even when there's less in it.
+                    list_height = list.content_size.y.min(list.inner_rect.height());
                     ui.add_space(8.0);
                     if let Some(why) = &blocked {
                         ui.add(egui::Label::new(egui::RichText::new(why).color(color::SUN)).wrap());
@@ -413,6 +414,19 @@ mod tests {
         }
         app.presets = (0..6).map(|n| Preset::of(&app.project, &format!("Mine {n}"))).collect();
         app.export_window.open = true;
+        // It also grows with what's in it while it's open.
+        let last = app.queue.split_off(1);
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec2(1400.0, 1300.0), Vec::new());
+        }
+        app.queue.extend(last);
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec2(1400.0, 1300.0), Vec::new());
+        }
+        let shapes = frame(&mut app, &ctx, vec2(1400.0, 1300.0), Vec::new());
+        for n in 0..6 {
+            assert!(find(&shapes, &format!("Export {n}")).is_some(), "Export {n} can't be seen");
+        }
         for size in [vec2(560.0, 620.0), vec2(800.0, 640.0), vec2(1400.0, 900.0)] {
             for _ in 0..3 {
                 frame(&mut app, &ctx, size, Vec::new());
