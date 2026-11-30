@@ -5,14 +5,12 @@
 //! the parts are joined at the end: see `start`.
 
 use crate::captions;
-use crate::ffmpeg::{command, ffmpeg, is_gif};
+use crate::ffmpeg::{command, ffmpeg, is_gif, progress_time};
 use crate::project::{ExportFormat, MediaKind, Project, TrackKind, new_id};
+use crate::watch::Watch;
 use serde::{Deserialize, Serialize};
-use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::Duration;
 
 /// A way to deliver, as the web StreamCuts' export presets: frame size, frame rate, format and loudness.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -86,6 +84,14 @@ impl Preset {
         out
     }
 
+    /// "1080×1920 · 30 fps", or the format when that's just sound.
+    pub fn size(&self) -> String {
+        match self.format {
+            ExportFormat::Audio => self.format.label().to_owned(),
+            _ => format!("{}×{} · {} fps", self.width, self.height, self.fps),
+        }
+    }
+
     pub fn describe(&self) -> String {
         let sound = if self.even_loudness && self.format != ExportFormat::Audio {
             " · even loudness"
@@ -93,14 +99,8 @@ impl Preset {
             ""
         };
         match self.format {
-            ExportFormat::Audio => format!("{}{sound}", self.format.label()),
-            _ => format!(
-                "{}×{} · {} fps · {}{sound}",
-                self.width,
-                self.height,
-                self.fps,
-                self.format.label()
-            ),
+            ExportFormat::Audio => self.size(),
+            _ => format!("{} · {}{sound}", self.size(), self.format.label()),
         }
     }
 
@@ -123,7 +123,8 @@ impl Preset {
 /// Where your saved presets live, in the app's data folder.
 const PRESETS: &str = "export-presets.json";
 
-/// One render in the queue: the project as it was when queued, at a preset's settings.
+/// An export: the project as it was when it was asked for, and what its file is called (without the extension). They
+/// render one after another.
 pub struct Queued {
     pub id: String,
     pub name: String,
@@ -134,17 +135,23 @@ pub struct Queued {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Status {
     Waiting,
-    Rendering(PathBuf),
+    Rendering,
     Done(PathBuf),
     Failed(String),
+    Stopped,
 }
 
 impl Queued {
+    /// The project as `preset` renders it.
     pub fn new(project: &Project, preset: &Preset) -> Self {
+        Self::as_is(preset.apply(project), format!("{} - {}", project.name, preset.name))
+    }
+
+    pub fn as_is(project: Project, name: String) -> Self {
         Queued {
             id: new_id(),
-            name: format!("{} - {}", project.name, preset.name),
-            project: preset.apply(project),
+            name,
+            project,
             status: Status::Waiting,
         }
     }
@@ -523,11 +530,9 @@ pub fn arguments_for(project: &Project, output: &Path, streams: Streams) -> Resu
     Ok(args)
 }
 
-/// A running export, readable from the UI.
+/// A running export.
 pub struct Export {
-    /// Per mille done.
-    pub progress: Arc<AtomicU32>,
-    pub cancel: Arc<AtomicBool>,
+    pub watch: Watch,
     pub result: std::sync::mpsc::Receiver<Result<(), String>>,
 }
 
@@ -599,41 +604,53 @@ pub fn parts(project: &Project) -> Vec<(f64, f64)> {
 pub fn start(project: &Project, output: &Path, ctx: egui::Context) -> Result<Export, String> {
     let args = arguments(project, output)?;
     let total = project.duration();
-    let progress = Arc::new(AtomicU32::new(0));
-    let cancel = Arc::new(AtomicBool::new(false));
+    let watch = Watch::default();
     let (send, result) = std::sync::mpsc::channel();
     let folder = std::env::temp_dir().join(format!("streamcuts-export-{}", new_id()));
     std::fs::create_dir_all(&folder).map_err(|e| format!("Couldn't get the export ready ({e})."))?;
     let project = project.clone();
-    let (progress_out, cancel_in) = (progress.clone(), cancel.clone());
+    let working = watch.clone();
     let output = output.to_path_buf();
     std::thread::spawn(move || {
         let spans = parts(&project);
         // The join at the end is quick: the last 2% of the bar.
-        let report = |done: f64| {
-            progress_out.store((done / total * 980.0).clamp(0.0, 1000.0) as u32, Ordering::Relaxed);
-            ctx.request_repaint();
-        };
-        let outcome = render(&project, &spans, &args, &output, &folder, &cancel_in, report);
+        let report = |done: f64| working.progress((done / total * 0.98) as f32);
+        let outcome = render(&project, &spans, &args, &output, &folder, &working, report);
         let _ = std::fs::remove_dir_all(&folder);
-        let outcome = if cancel_in.load(Ordering::Relaxed) {
+        // Stopped or failed, it may have left a broken file behind.
+        if outcome.is_err() {
             let _ = std::fs::remove_file(&output);
-            Err("Export stopped.".into())
-        } else {
-            // A failed run may have left a broken file behind.
-            if outcome.is_err() {
-                let _ = std::fs::remove_file(&output);
-            }
-            outcome
-        };
+        }
         let _ = send.send(outcome);
         ctx.request_repaint();
     });
-    Ok(Export {
-        progress,
-        cancel,
-        result,
-    })
+    Ok(Export { watch, result })
+}
+
+/// Deletes what work that was cut off (by a crash, or the computer going off) left in `temp`: the folders of exports
+/// and transcriptions in which nothing has changed for this long.
+pub fn clear_leftovers(temp: &Path, unchanged: Duration) {
+    const FOLDERS: [&str; 3] = ["streamcuts-export-", "streamcuts-captions-", "streamcuts-speech-"];
+    for entry in std::fs::read_dir(temp).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if FOLDERS.iter().any(|folder| name.starts_with(folder)) && is_unchanged(&entry.path(), unchanged) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// Whether neither a folder nor anything in it has changed for this long (as far as can be told).
+fn is_unchanged(folder: &Path, long: Duration) -> bool {
+    let old = |meta: std::io::Result<std::fs::Metadata>| {
+        meta.and_then(|meta| meta.modified()).is_ok_and(|at| at.elapsed().is_ok_and(|since| since >= long))
+    };
+    let Ok(entries) = std::fs::read_dir(folder) else { return false };
+    old(std::fs::metadata(folder))
+        && entries.into_iter().all(|entry| {
+            entry.is_ok_and(|entry| {
+                entry.file_type().is_ok_and(|kind| if kind.is_dir() { is_unchanged(&entry.path(), long) } else { old(entry.metadata()) })
+            })
+        })
 }
 
 /// Renders each span of the timeline (`parts`) on its own, the picture and the sound in runs of their own (see
@@ -645,7 +662,7 @@ fn render(
     whole: &[String],
     output: &Path,
     folder: &Path,
-    cancel: &AtomicBool,
+    watch: &Watch,
     report: impl Fn(f64),
 ) -> Result<(), String> {
     let picture = project.export_format != ExportFormat::Audio;
@@ -659,13 +676,13 @@ fn render(
         if picture {
             let file = format!("picture{k}.mkv");
             let args = prepare(&part, arguments_for(&part, &folder.join(&file), Streams::Picture)?, &dir, true)?;
-            run(&args, &dir, cancel, |t| report(done + t))?;
+            run(&args, &dir, watch, |t| report(done + t))?;
             pictures.push_str(&format!("file '{file}'\n"));
         }
         if sound {
             let file = format!("sound{k}.wav");
             let args = prepare(&part, arguments_for(&part, &folder.join(&file), Streams::Sound)?, &dir, false)?;
-            run(&args, &dir, cancel, |t| if !picture { report(done + t) })?;
+            run(&args, &dir, watch, |t| if !picture { report(done + t) })?;
             sounds.push_str(&format!("file '{file}'\n"));
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -700,7 +717,7 @@ fn render(
     args.extend(["-t".into(), format!("{:.3}", project.duration())]);
     args.extend(["-progress".into(), "pipe:1".into(), "-nostats".into()]);
     args.push(output.to_string_lossy().into_owned());
-    run(&args, folder, cancel, |_| {})?;
+    run(&args, folder, watch, |_| {})?;
     report(project.duration() / 0.98);
     Ok(())
 }
@@ -741,39 +758,18 @@ fn prepare(project: &Project, mut args: Vec<String>, folder: &Path, picture: boo
 }
 
 /// Runs FFmpeg in `folder` until it's done, telling `report` how many seconds it has written.
-fn run(args: &[String], folder: &Path, cancel: &AtomicBool, report: impl Fn(f64)) -> Result<(), String> {
-    let mut child = command(&ffmpeg())
-        .args(args)
-        .current_dir(folder)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("FFmpeg couldn't start ({e})."))?;
-    let stdout = child.stdout.take().expect("piped");
-    let mut stderr = child.stderr.take().expect("piped");
-    let errors = std::thread::spawn(move || {
-        let mut text = String::new();
-        let _ = std::io::Read::read_to_string(&mut stderr, &mut text);
-        text
-    });
-    for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-        if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            break;
-        }
-        if let Some(us) = line.strip_prefix("out_time_us=").and_then(|v| v.trim().parse::<f64>().ok()) {
-            report(us / 1e6);
-        }
-    }
-    let status = child.wait();
-    let errors = errors.join().unwrap_or_default();
-    if cancel.load(Ordering::Relaxed) {
-        return Err("Export stopped.".into());
-    }
-    match status {
-        Ok(s) if s.success() => Ok(()),
-        _ => Err(format!("Export failed: {}", errors.lines().last().unwrap_or("FFmpeg stopped"))),
-    }
+fn run(args: &[String], folder: &Path, watch: &Watch, report: impl Fn(f64)) -> Result<(), String> {
+    let ran = watch.run(
+        command(&ffmpeg()).args(args).current_dir(folder),
+        "",
+        |e| format!("FFmpeg couldn't start ({e})."),
+        |line| {
+            if let Some(at) = progress_time(line) {
+                report(at);
+            }
+        },
+    )?;
+    if ran.worked { Ok(()) } else { Err(ran.complaint().unwrap_or("FFmpeg stopped").to_owned()) }
 }
 
 #[cfg(test)]
@@ -795,6 +791,73 @@ mod tests {
             frame_rate: 30.0,
             attributes: Default::default(),
         }
+    }
+
+    #[test]
+    fn a_stopped_export_leaves_nothing_behind() {
+        // Too long to be over before it's stopped.
+        let mut project = Project::new("Stopped");
+        (project.width, project.height) = (1920, 1080);
+        let dir = std::env::temp_dir().join(format!("streamcuts-stopped-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let still = dir.join("still.png");
+        image::RgbaImage::from_pixel(1920, 1080, image::Rgba([200, 40, 40, 255])).save(&still).unwrap();
+        let picture = project.add_media(crate::ffmpeg::probe(&still).unwrap());
+        let clip = project.place(&picture, None, 0.0).unwrap();
+        project.clip_mut(&clip).unwrap().duration = 3600.0;
+        let folders = || {
+            let names = std::fs::read_dir(std::env::temp_dir()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned());
+            names.filter(|name| name.starts_with("streamcuts-export-")).collect::<std::collections::HashSet<_>>()
+        };
+        let before = folders();
+        let output = dir.join("out.mp4");
+        let run = start(&project, &output, egui::Context::default()).unwrap();
+        let made: Vec<String> = folders().difference(&before).cloned().collect();
+        assert!(!made.is_empty(), "it works in a folder of its own");
+        // Once FFmpeg has got somewhere.
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        while run.watch.step().progress.is_none_or(|done| done <= 0.0) && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let progress = run.watch.step().progress.unwrap();
+        assert!(progress > 0.0 && progress < 0.5, "{progress}");
+        run.watch.stop();
+        assert_eq!(run.result.recv_timeout(Duration::from_secs(20)).unwrap(), Err(crate::watch::STOPPED.to_owned()));
+        assert!(!output.exists());
+        // Other tests export too, so only this one's folder (which was new, and is gone) counts.
+        assert!(made.iter().any(|name| !std::env::temp_dir().join(name).exists()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_folders_nothing_is_using_are_cleared() {
+        let temp = std::env::temp_dir().join(format!("streamcuts-leftovers-{}", new_id()));
+        let long_ago = std::time::SystemTime::now() - Duration::from_secs(3 * 24 * 3600);
+        let age = |path: &Path, at| {
+            let mut open = std::fs::File::options();
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                // Opening a folder needs FILE_FLAG_BACKUP_SEMANTICS, and setting its times write access to those.
+                open.custom_flags(0x0200_0000).access_mode(0x0100);
+            }
+            open.write(true).open(path).unwrap().set_modified(at).unwrap();
+        };
+        for (name, part) in [("streamcuts-export-old", long_ago), ("streamcuts-export-new", std::time::SystemTime::now()), ("streamcuts-frames-old", long_ago)] {
+            let inner = temp.join(name).join("part0");
+            std::fs::create_dir_all(&inner).unwrap();
+            let file = inner.join("picture0.mkv");
+            std::fs::write(&file, "x").unwrap();
+            age(&file, part);
+            age(&inner, long_ago);
+            age(&temp.join(name), long_ago);
+        }
+        clear_leftovers(&temp, Duration::from_secs(24 * 3600));
+        assert!(!temp.join("streamcuts-export-old").exists());
+        assert!(temp.join("streamcuts-export-new").exists(), "something in it was just written");
+        assert!(temp.join("streamcuts-frames-old").exists(), "not one of these");
+        clear_leftovers(&temp.join("nowhere"), Duration::ZERO);
+        std::fs::remove_dir_all(temp).unwrap();
     }
 
     #[test]

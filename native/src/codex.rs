@@ -5,11 +5,9 @@
 
 use crate::project::{Project, TrackKind, Transition};
 use crate::speech::{self, Spoken};
+use crate::watch::Watch;
 use serde::{Deserialize, Serialize};
-use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::sync::{Arc, Mutex};
 
 pub const DEFAULT_MODEL: &str = "gpt-6-sol";
 
@@ -309,21 +307,6 @@ fn codex_command() -> std::process::Command {
     }
 }
 
-/// A running Codex request that can be stopped from another thread.
-#[derive(Clone, Default)]
-pub struct Stopper(Arc<Mutex<Option<u32>>>);
-
-impl Stopper {
-    /// Ends the request (and what it started).
-    pub fn stop(&self) {
-        if let Some(pid) = self.0.lock().ok().and_then(|mut p| p.take()) {
-            let _ = crate::ffmpeg::command(Path::new("taskkill"))
-                .args(["/PID", &pid.to_string(), "/T", "/F"])
-                .output();
-        }
-    }
-}
-
 /// Asks Codex, starting a conversation or carrying on `thread`, with the answer held to `schema`. `dir` is where it
 /// runs (its own folder, so nothing nearby gets read in). Returns the conversation's id and the answer's text. Blocking:
 /// run it off the UI thread.
@@ -333,9 +316,9 @@ pub fn ask(
     model: &str,
     dir: &Path,
     schema: &serde_json::Value,
-    progress: &dyn Fn(String),
-    stopper: &Stopper,
+    watch: &Watch,
 ) -> Result<(Option<String>, String), String> {
+    watch.check()?;
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let schema_path = dir.join("schema.json");
     std::fs::write(&schema_path, serde_json::to_vec_pretty(schema).unwrap()).map_err(|e| e.to_string())?;
@@ -360,33 +343,18 @@ pub fn ask(
         }
     }
     command.arg("-").current_dir(dir);
-    let mut child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("Codex couldn't start ({e}). Install the Codex CLI (npm i -g @openai/codex) and sign in."))?;
-    if let Ok(mut pid) = stopper.0.lock() {
-        *pid = Some(child.id());
-    }
-    child.stdin.take().unwrap().write_all(prompt.as_bytes()).map_err(|e| e.to_string())?;
-    let stderr = child.stderr.take().unwrap();
-    let errors = std::thread::spawn(move || {
-        let mut text = String::new();
-        let _ = std::io::Read::read_to_string(&mut BufReader::new(stderr), &mut text);
-        text
-    });
     let mut started = thread.map(str::to_owned);
     let mut failure = None;
-    for line in BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok) {
-        let Ok(event) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
+    let missing = |e| format!("Codex couldn't start ({e}). Install the Codex CLI (npm i -g @openai/codex) and sign in.");
+    let ran = watch.run(&mut command, prompt, missing, |line| {
+        let Ok(event) = serde_json::from_str::<serde_json::Value>(line) else { return };
         match event["type"].as_str().unwrap_or("") {
-            "thread.started" => started = event["thread_id"].as_str().map(str::to_owned).or(started),
-            "turn.started" => progress("Codex is thinking".into()),
+            "thread.started" => started = event["thread_id"].as_str().map(str::to_owned).or(started.take()),
+            "turn.started" => watch.say("Codex is thinking"),
             "item.started" | "item.completed" => match event["item"]["type"].as_str().unwrap_or("") {
-                "reasoning" => progress("Codex is thinking".into()),
-                "command_execution" => progress("Codex is looking something up".into()),
-                "agent_message" => progress("Codex is writing its answer".into()),
+                "reasoning" => watch.say("Codex is thinking"),
+                "command_execution" => watch.say("Codex is looking something up"),
+                "agent_message" => watch.say("Codex is writing its answer"),
                 _ => {}
             },
             "turn.failed" | "error" => {
@@ -399,20 +367,15 @@ pub fn ask(
             }
             _ => {}
         }
-    }
-    let status = child.wait().map_err(|e| e.to_string())?;
-    let stopped = stopper.0.lock().map(|p| p.is_none()).unwrap_or(false);
-    if let Ok(mut pid) = stopper.0.lock() {
-        *pid = None;
-    }
-    let errors = errors.join().unwrap_or_default();
+    });
     let text = std::fs::read_to_string(&answer).ok();
     let _ = std::fs::remove_file(&answer);
+    let ran = ran?;
     match text.filter(|t| !t.trim().is_empty()) {
-        Some(text) if status.success() => Ok((started, text)),
-        _ if stopped => Err("Stopped.".into()),
+        Some(text) if ran.worked => Ok((started, text)),
         _ => Err(failure.unwrap_or_else(|| {
-            let last = errors
+            let last = ran
+                .errors
                 .lines()
                 .filter(|l| !l.trim().is_empty() && !l.contains("failed to load skill"))
                 .last()
@@ -473,6 +436,15 @@ mod tests {
     }
 
     #[test]
+    fn stopped_before_its_asked_nothing_is_sent() {
+        let watch = Watch::default();
+        watch.stop();
+        let dir = std::env::temp_dir().join(format!("streamcuts-codex-unasked-{}", crate::project::new_id()));
+        assert_eq!(ask("Edit it", None, DEFAULT_MODEL, &dir, &schema(), &watch).unwrap_err(), crate::watch::STOPPED);
+        assert!(!dir.exists(), "it doesn't even get a folder ready");
+    }
+
+    #[test]
     fn the_schema_lists_every_kind_and_style() {
         let schema = schema();
         let kinds = &schema["properties"]["operations"]["items"]["properties"]["kind"]["enum"];
@@ -525,21 +497,19 @@ mod live {
     #[ignore]
     fn codex_answers_and_remembers() {
         let dir = std::env::temp_dir().join(format!("streamcuts-codex-{}", crate::project::new_id()));
-        let stopper = Stopper::default();
-        let said = std::sync::Mutex::new(Vec::new());
-        let progress = |s: String| said.lock().unwrap().push(s);
+        let watch = Watch::default();
         let prompt = format!(
             "{}\n\nThe video: one clip, 0-10 s. At 4.2-4.9 the person says \"boom\".\n\nThe person asks: add a fitting sound effect when they say boom, nothing else.",
             instructions("Sounds come from Freesound.")
         );
-        let (thread, text) = ask(&prompt, None, DEFAULT_MODEL, &dir, &schema(), &progress, &stopper).unwrap();
+        let (thread, text) = ask(&prompt, None, DEFAULT_MODEL, &dir, &schema(), &watch).unwrap();
         let plan: Plan = parse(&text).unwrap();
         println!("{plan:#?}");
         assert!(thread.is_some());
         assert!(plan.operations.iter().any(|o| o.kind == Kind::Sound), "{plan:?}");
-        let (again, text) = ask("The project now has your sound as clip s1 on an audio track, 4.20-4.90. Make that sound quieter, at volume 0.3. Only that change.", thread.as_deref(), DEFAULT_MODEL, &dir, &schema(), &progress, &stopper).unwrap();
+        let (again, text) = ask("The project now has your sound as clip s1 on an audio track, 4.20-4.90. Make that sound quieter, at volume 0.3. Only that change.", thread.as_deref(), DEFAULT_MODEL, &dir, &schema(), &watch).unwrap();
         let plan: Plan = parse(&text).unwrap();
-        println!("{plan:#?}\n{:?}", said.lock().unwrap());
+        println!("{plan:#?}\n{:?}", watch.step());
         assert_eq!(again, thread);
         assert!(plan.operations.iter().any(|o| o.kind == Kind::Volume && o.clip.as_deref() == Some("s1") && o.value == Some(0.3)), "{plan:?}");
         let _ = std::fs::remove_dir_all(dir);

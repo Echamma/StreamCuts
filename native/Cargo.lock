@@ -727,6 +727,7 @@ dependencies = [
  "eframe",
  "egui",
  "rfd",
+ "windows",
 ]
 
 [[package]]

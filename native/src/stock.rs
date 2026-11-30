@@ -5,12 +5,11 @@
 //! folder and reused when the same thing is asked for again.
 
 use crate::ffmpeg;
+use crate::watch::Watch;
 use canopy_ui::canopy_core::settings::Settings;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 
 /// The person's keys and folders. They used to be kept per space in StreamCuts' data folder (as this, under
 /// `keys` in `codex/settings.json`); now they're Canopy's shared settings, and [`migrate`] moves old ones there.
@@ -97,7 +96,7 @@ pub const PICTURES: [&str; 6] = ["png", "jpg", "jpeg", "webp", "gif", "bmp"];
 pub const VIDEOS: [&str; 7] = ["mp4", "mov", "webm", "mkv", "m4v", "avi", "gif"];
 
 /// Fetches what's wanted into `dir`, or finds it there (or in the sound folder) from before.
-pub fn find(want: Want, query: &str, keys: &Keys, dir: &Path) -> Result<Found, String> {
+pub fn find(want: Want, query: &str, keys: &Keys, dir: &Path, watch: &Watch) -> Result<Found, String> {
     let query = query.trim();
     if query.is_empty() {
         return Err("Nothing to search for.".into());
@@ -117,24 +116,24 @@ pub fn find(want: Want, query: &str, keys: &Keys, dir: &Path) -> Result<Found, S
     let found = match want {
         Want::Sound { longest } => match keys.sounds.as_deref().and_then(|folder| from_folder(folder, query)) {
             Some(path) => Found { credit: String::new(), path },
-            None if !keys.freesound.trim().is_empty() => freesound(query, longest, &keys.freesound, dir)?,
+            None if !keys.freesound.trim().is_empty() => freesound(query, longest, &keys.freesound, dir, watch)?,
             None if keys.sounds.is_some() => return Err(format!("No sound like \"{query}\" in your sound folder, and no Freesound key to look further.")),
             None => return Err("Add a sound folder or a Freesound key to get sounds.".into()),
         },
         // The person's own pictures and videos first; the services only when nothing there fits.
         Want::Gif { sticker } => match keys.pictures.as_deref().and_then(|folder| from_media_folder(folder, query, &["gif"])) {
             Some(path) => Found { credit: String::new(), path },
-            None if !keys.giphy.trim().is_empty() => giphy(query, sticker, &keys.giphy, dir)?,
+            None if !keys.giphy.trim().is_empty() => giphy(query, sticker, &keys.giphy, dir, watch)?,
             None => return Err(missing("GIF", query, keys.pictures.is_some(), "pictures", "GIPHY")),
         },
         Want::Picture => match keys.pictures.as_deref().and_then(|folder| from_media_folder(folder, query, &PICTURES)) {
             Some(path) => Found { credit: String::new(), path },
-            None if !keys.pixabay.trim().is_empty() => pixabay_picture(query, &keys.pixabay, dir)?,
+            None if !keys.pixabay.trim().is_empty() => pixabay_picture(query, &keys.pixabay, dir, watch)?,
             None => return Err(missing("picture", query, keys.pictures.is_some(), "pictures", "Pixabay")),
         },
         Want::StockVideo => match keys.videos.as_deref().and_then(|folder| from_media_folder(folder, query, &VIDEOS)) {
             Some(path) => Found { credit: String::new(), path },
-            None if !keys.pixabay.trim().is_empty() => pixabay_video(query, &keys.pixabay, dir)?,
+            None if !keys.pixabay.trim().is_empty() => pixabay_video(query, &keys.pixabay, dir, watch)?,
             None => return Err(missing("video", query, keys.videos.is_some(), "videos", "Pixabay")),
         },
     };
@@ -161,7 +160,7 @@ fn missing(what: &str, query: &str, have_folder: bool, folder: &str, service: &s
     }
 }
 
-fn giphy(query: &str, sticker: bool, key: &str, dir: &Path) -> Result<Found, String> {
+fn giphy(query: &str, sticker: bool, key: &str, dir: &Path, watch: &Watch) -> Result<Found, String> {
     need(key, "GIPHY")?;
     let kind = if sticker { "stickers" } else { "gifs" };
     let url = format!(
@@ -169,25 +168,25 @@ fn giphy(query: &str, sticker: bool, key: &str, dir: &Path) -> Result<Found, Str
         encode(key.trim()),
         encode(&query.chars().take(50).collect::<String>())
     );
-    let reply = get_json(&url, "GIPHY")?;
+    let reply = get_json(&url, "GIPHY", watch)?;
     let hit = reply["data"]
         .as_array()
         .and_then(|list| list.iter().find(|g| g["images"]["original"]["url"].is_string()))
         .ok_or_else(|| format!("GIPHY has no {} for \"{query}\".", if sticker { "sticker" } else { "GIF" }))?;
     let id = hit["id"].as_str().unwrap_or("gif");
     let path = dir.join(format!("giphy-{}.gif", safe(id)));
-    download(hit["images"]["original"]["url"].as_str().unwrap(), &path)?;
+    download(hit["images"]["original"]["url"].as_str().unwrap(), &path, watch)?;
     Ok(Found { path, credit: "GIPHY".into() })
 }
 
-fn pixabay_picture(query: &str, key: &str, dir: &Path) -> Result<Found, String> {
+fn pixabay_picture(query: &str, key: &str, dir: &Path, watch: &Watch) -> Result<Found, String> {
     need(key, "Pixabay")?;
     let url = format!(
         "https://pixabay.com/api/?key={}&q={}&image_type=all&safesearch=true&per_page=5",
         encode(key.trim()),
         encode(&query.chars().take(100).collect::<String>())
     );
-    let reply = get_json(&url, "Pixabay")?;
+    let reply = get_json(&url, "Pixabay", watch)?;
     let hit = reply["hits"]
         .as_array()
         .and_then(|list| list.iter().find(|h| h["largeImageURL"].is_string()))
@@ -195,18 +194,18 @@ fn pixabay_picture(query: &str, key: &str, dir: &Path) -> Result<Found, String> 
     let link = hit["largeImageURL"].as_str().unwrap();
     let extension = if link.to_lowercase().ends_with(".png") { "png" } else { "jpg" };
     let path = dir.join(format!("pixabay-{}.{extension}", hit["id"]));
-    download(link, &path)?;
+    download(link, &path, watch)?;
     Ok(Found { path, credit: format!("{} on Pixabay", hit["user"].as_str().unwrap_or("Pixabay")) })
 }
 
-fn pixabay_video(query: &str, key: &str, dir: &Path) -> Result<Found, String> {
+fn pixabay_video(query: &str, key: &str, dir: &Path, watch: &Watch) -> Result<Found, String> {
     need(key, "Pixabay")?;
     let url = format!(
         "https://pixabay.com/api/videos/?key={}&q={}&safesearch=true&per_page=5",
         encode(key.trim()),
         encode(&query.chars().take(100).collect::<String>())
     );
-    let reply = get_json(&url, "Pixabay")?;
+    let reply = get_json(&url, "Pixabay", watch)?;
     let pick = |h: &serde_json::Value| {
         ["medium", "small", "large", "tiny"]
             .iter()
@@ -217,11 +216,11 @@ fn pixabay_video(query: &str, key: &str, dir: &Path) -> Result<Found, String> {
         .and_then(|list| list.iter().find_map(|h| pick(h).map(|l| (h, l))))
         .ok_or_else(|| format!("Pixabay has no video for \"{query}\"."))?;
     let path = dir.join(format!("pixabay-{}.mp4", hit["id"]));
-    download(&link, &path)?;
+    download(&link, &path, watch)?;
     Ok(Found { path, credit: format!("{} on Pixabay", hit["user"].as_str().unwrap_or("Pixabay")) })
 }
 
-fn freesound(query: &str, longest: f64, key: &str, dir: &Path) -> Result<Found, String> {
+fn freesound(query: &str, longest: f64, key: &str, dir: &Path, watch: &Watch) -> Result<Found, String> {
     let filter = format!("duration:[0.1 TO {:.0}]", longest.clamp(2.0, 600.0).ceil());
     let url = format!(
         "https://freesound.org/apiv2/search/text/?query={}&filter={}&fields=id,name,username,license,previews&page_size=5&token={}",
@@ -229,13 +228,13 @@ fn freesound(query: &str, longest: f64, key: &str, dir: &Path) -> Result<Found, 
         encode(&filter),
         encode(key.trim())
     );
-    let reply = get_json(&url, "Freesound")?;
+    let reply = get_json(&url, "Freesound", watch)?;
     let hit = reply["results"]
         .as_array()
         .and_then(|list| list.iter().find(|r| r["previews"]["preview-hq-mp3"].is_string()))
         .ok_or_else(|| format!("Freesound has no sound for \"{query}\"."))?;
     let path = dir.join(format!("freesound-{}.mp3", hit["id"]));
-    download(hit["previews"]["preview-hq-mp3"].as_str().unwrap(), &path)?;
+    download(hit["previews"]["preview-hq-mp3"].as_str().unwrap(), &path, watch)?;
     let license = hit["license"].as_str().unwrap_or("");
     let license = if license.contains("/zero/") {
         "CC0"
@@ -358,34 +357,25 @@ pub fn encode(text: &str) -> String {
 }
 
 /// Runs curl with `url` (and whatever else) given on its standard input as a config file.
-fn curl(config: &str, out: Option<&Path>) -> Result<Vec<u8>, String> {
+fn curl(config: &str, out: Option<&Path>, watch: &Watch) -> Result<Vec<u8>, String> {
     let mut command = ffmpeg::command(Path::new("curl.exe"));
     command.args(["--silent", "--show-error", "--location", "--max-time", "120", "--max-filesize", "80000000"]);
     if let Some(out) = out {
         command.arg("--fail").arg("--output").arg(out);
     }
-    let mut child = command
-        .args(["--config", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("curl.exe couldn't start ({e})."))?;
-    child.stdin.take().unwrap().write_all(config.as_bytes()).map_err(|e| e.to_string())?;
-    let output = child.wait_with_output().map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        let error = String::from_utf8_lossy(&output.stderr);
-        return Err(error.lines().last().unwrap_or("the download failed").trim().to_owned());
+    let ran = watch.run(command.args(["--config", "-"]), config, |e| format!("curl.exe couldn't start ({e})."), |_| ())?;
+    if !ran.worked {
+        return Err(ran.complaint().unwrap_or("the download failed").to_owned());
     }
-    Ok(output.stdout)
+    Ok(ran.output)
 }
 
 fn config_url(url: &str) -> String {
     format!("url = \"{}\"\nuser-agent = \"StreamCuts\"\n", url.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-fn get_json(url: &str, service: &str) -> Result<serde_json::Value, String> {
-    let body = curl(&(config_url(url) + "write-out = \"\\n%{http_code}\"\n"), None)?;
+fn get_json(url: &str, service: &str, watch: &Watch) -> Result<serde_json::Value, String> {
+    let body = curl(&(config_url(url) + "write-out = \"\\n%{http_code}\"\n"), None, watch)?;
     let text = String::from_utf8_lossy(&body);
     let (json, status) = text.rsplit_once('\n').unwrap_or((&text, "200"));
     let status: u16 = status.trim().parse().unwrap_or(0);
@@ -401,7 +391,7 @@ fn get_json(url: &str, service: &str) -> Result<serde_json::Value, String> {
     }
 }
 
-fn download(url: &str, path: &Path) -> Result<(), String> {
+fn download(url: &str, path: &Path, watch: &Watch) -> Result<(), String> {
     if path.is_file() {
         return Ok(());
     }
@@ -409,13 +399,22 @@ fn download(url: &str, path: &Path) -> Result<(), String> {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
     let partial = path.with_extension("part");
-    curl(&config_url(url), Some(&partial)).map_err(|e| format!("The download failed: {e}"))?;
+    if let Err(error) = curl(&config_url(url), Some(&partial), watch) {
+        let _ = std::fs::remove_file(&partial);
+        return Err(format!("The download failed: {error}"));
+    }
     std::fs::rename(&partial, path).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+
+    /// What nothing stops.
+    fn on() -> Watch {
+        Watch::default()
+    }
 
     #[test]
     fn sounds_are_picked_from_the_folder_by_name() {
@@ -431,10 +430,10 @@ mod tests {
         assert!(from_folder(&dir, "sad violin").is_none());
         // Asked for again, the same file comes from the index; without keys or a folder, a clear message.
         let keys = Keys { sounds: Some(dir.clone()), ..Keys::default() };
-        let first = find(Want::Sound { longest: 5.0 }, "Air horn", &keys, &dir.join("assets")).unwrap();
-        assert_eq!(find(Want::Sound { longest: 5.0 }, "air horn", &keys, &dir.join("assets")).unwrap(), first);
-        assert!(find(Want::Sound { longest: 5.0 }, "sad violin", &keys, &dir.join("assets")).unwrap_err().contains("sound folder"));
-        assert!(find(Want::Gif { sticker: false }, "wow", &Keys::default(), &dir).unwrap_err().contains("GIPHY key"));
+        let first = find(Want::Sound { longest: 5.0 }, "Air horn", &keys, &dir.join("assets"), &on()).unwrap();
+        assert_eq!(find(Want::Sound { longest: 5.0 }, "air horn", &keys, &dir.join("assets"), &on()).unwrap(), first);
+        assert!(find(Want::Sound { longest: 5.0 }, "sad violin", &keys, &dir.join("assets"), &on()).unwrap_err().contains("sound folder"));
+        assert!(find(Want::Gif { sticker: false }, "wow", &Keys::default(), &dir, &on()).unwrap_err().contains("GIPHY key"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -450,16 +449,16 @@ mod tests {
         let keys = Keys { pixabay: "unused".into(), giphy: "unused".into(), pictures: Some(dir.join("Pictures")), videos: Some(dir.join("Videos")), ..Keys::default() };
         let assets = dir.join("assets");
         let name = |found: Found| found.path.file_name().unwrap().to_string_lossy().into_owned();
-        assert_eq!(name(find(Want::Picture, "creeper face", &keys, &assets).unwrap()), "creeper face.png");
-        assert_eq!(name(find(Want::Picture, "IMG_0412.jpg", &keys, &assets).unwrap()), "IMG_0412.jpg");
-        assert_eq!(name(find(Want::Gif { sticker: false }, "creeper dancing", &keys, &assets).unwrap()), "dancing creeper.gif");
-        assert_eq!(name(find(Want::StockVideo, "creeper explosion", &keys, &assets).unwrap()), "creeper explosion.mp4");
+        assert_eq!(name(find(Want::Picture, "creeper face", &keys, &assets, &on()).unwrap()), "creeper face.png");
+        assert_eq!(name(find(Want::Picture, "IMG_0412.jpg", &keys, &assets, &on()).unwrap()), "IMG_0412.jpg");
+        assert_eq!(name(find(Want::Gif { sticker: false }, "creeper dancing", &keys, &assets, &on()).unwrap()), "dancing creeper.gif");
+        assert_eq!(name(find(Want::StockVideo, "creeper explosion", &keys, &assets, &on()).unwrap()), "creeper explosion.mp4");
         // One shared word out of three isn't enough to take a file.
         assert!(from_media_folder(&dir.join("Pictures"), "happy creeper birthday cake", &PICTURES).is_none());
         // No fit and no key: said plainly.
         let folders_only = Keys { pictures: Some(dir.join("Pictures")), ..Keys::default() };
-        assert!(find(Want::Picture, "sunset beach", &folders_only, &assets).unwrap_err().contains("pictures folder, and no Pixabay key"));
-        assert!(find(Want::StockVideo, "sunset", &Keys::default(), &assets).unwrap_err().contains("videos folder or your Pixabay key"));
+        assert!(find(Want::Picture, "sunset beach", &folders_only, &assets, &on()).unwrap_err().contains("pictures folder, and no Pixabay key"));
+        assert!(find(Want::StockVideo, "sunset", &Keys::default(), &assets, &on()).unwrap_err().contains("videos folder or your Pixabay key"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -501,16 +500,21 @@ mod tests {
     #[test]
     fn answers_and_downloads_come_through_curl() {
         let (url, server) = serve(200, r#"{"data":[{"id":"abc"}]}"#);
-        assert_eq!(get_json(&url, "GIPHY").unwrap()["data"][0]["id"], "abc");
+        assert_eq!(get_json(&url, "GIPHY", &on()).unwrap()["data"][0]["id"], "abc");
         assert!(server.join().unwrap().starts_with("GET /thing?api_key=secret"));
         let (url, server) = serve(403, r#"{"message":"Invalid key"}"#);
-        assert_eq!(get_json(&url, "Pixabay").unwrap_err(), "Pixabay didn't accept your key.");
+        assert_eq!(get_json(&url, "Pixabay", &on()).unwrap_err(), "Pixabay didn't accept your key.");
         server.join().unwrap();
         let (url, server) = serve(200, "GIF89a");
         let dir = std::env::temp_dir().join(format!("streamcuts-download-{}", crate::project::new_id()));
-        download(&url, &dir.join("a.gif")).unwrap();
+        download(&url, &dir.join("a.gif"), &on()).unwrap();
         assert_eq!(std::fs::read(dir.join("a.gif")).unwrap(), b"GIF89a");
         server.join().unwrap();
+        // Stopped, nothing's downloaded.
+        let stopped = on();
+        stopped.stop();
+        assert!(download(&url, &dir.join("b.gif"), &stopped).unwrap_err().contains(crate::watch::STOPPED));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -10,9 +10,9 @@ use crate::codex::{self, Plan};
 use crate::project::Media;
 use crate::speech::{self, Spoken};
 use crate::stock::{self, Keys};
+use crate::watch::Watch;
 use serde::{Deserialize, Serialize};
-use std::sync::Mutex;
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 const FULL_EDIT: &str = "Edit this video properly: cut the dead air, false starts and boring bits; add GIFs, pictures, sound effects and titles where they fit; and give the cuts transitions.";
 
@@ -35,11 +35,29 @@ struct Message {
     problems: Vec<String>,
 }
 
+impl Message {
+    fn from_codex(text: impl Into<String>) -> Self {
+        Self { mine: false, text: text.into(), notes: Vec::new(), problems: Vec::new() }
+    }
+}
+
+/// A project's chat, kept in its Codex folder.
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct Saved {
     thread: Option<String>,
     messages: Vec<Message>,
+}
+
+impl Saved {
+    fn load(dir: &std::path::Path) -> Self {
+        std::fs::read(dir.join("chat.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+
+    fn save(&self, dir: &std::path::Path) {
+        let _ = std::fs::create_dir_all(dir);
+        let _ = std::fs::write(dir.join("chat.json"), serde_json::to_vec_pretty(self).unwrap_or_default());
+    }
 }
 
 enum Ask {
@@ -48,27 +66,62 @@ enum Ask {
     Refresh,
 }
 
-enum Finished {
-    Edited {
-        project: String,
-        thread: Option<String>,
-        plan: Plan,
-        fetched: HashMap<usize, Result<(Media, String), String>>,
-        words: Vec<Spoken>,
-    },
+/// What Codex makes.
+#[derive(Serialize, Deserialize)]
+enum Made {
+    Edit(Edit),
     Shorts {
         media: String,
-        result: Result<Vec<Suggestion>, String>,
+        suggestions: Vec<Suggestion>,
     },
-    Transcribed(Result<usize, String>),
-    Failed(String),
+    /// A fresh transcript, with this many words.
+    Transcript(usize),
+}
+
+impl Made {
+    /// Whether it waits until its project is open: it changes it, or is something to pick from.
+    fn waits(&self) -> bool {
+        match self {
+            Made::Edit(edit) => edit.changes(),
+            Made::Shorts { suggestions, .. } => !suggestions.is_empty(),
+            Made::Transcript(_) => false,
+        }
+    }
+}
+
+/// Codex's answer, with what was fetched for it and the words it was given.
+#[derive(Serialize, Deserialize)]
+struct Edit {
+    thread: Option<String>,
+    plan: Plan,
+    fetched: HashMap<usize, Result<(Media, String), String>>,
+    words: Vec<Spoken>,
+}
+
+impl Edit {
+    /// Whether it changes anything, or just answers.
+    fn changes(&self) -> bool {
+        !self.plan.operations.is_empty() || self.plan.transition_for_bare_cuts.is_some()
+    }
+}
+
+/// What Codex made for a project that wasn't open, in its Codex folder until it is.
+const HELD: &str = "made.json";
+
+fn hold(dir: &std::path::Path, made: &Made) -> Result<(), String> {
+    let json = serde_json::to_vec(made).map_err(|e| e.to_string())?;
+    canopy_ui::canopy_core::files::write_atomic(&dir.join(HELD), &json).map_err(|e| e.0)
 }
 
 struct Running {
-    status: Arc<Mutex<String>>,
+    /// The project it's for, and its name.
+    project: String,
+    name: String,
+    /// "Codex is working on"
+    doing: &'static str,
     started: Instant,
-    stopper: codex::Stopper,
-    done: Receiver<Finished>,
+    watch: Watch,
+    done: Receiver<Result<Made, String>>,
 }
 
 #[derive(Default)]
@@ -139,18 +192,13 @@ impl StreamCuts {
         if self.codex.loaded.as_deref() == Some(self.project.id.as_str()) {
             return;
         }
-        self.codex.saved = std::fs::read(self.codex_dir().join("chat.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+        self.codex.saved = Saved::load(&self.codex_dir());
         self.codex.loaded = Some(self.project.id.clone());
         self.codex.words_for = None;
     }
 
     fn codex_save(&self) {
-        let dir = self.codex_dir();
-        let _ = std::fs::create_dir_all(&dir);
-        let _ = std::fs::write(dir.join("chat.json"), serde_json::to_vec_pretty(&self.codex.saved).unwrap_or_default());
+        self.codex.saved.save(&self.codex_dir());
     }
 
     pub(super) fn codex_toggle(&mut self) {
@@ -173,51 +221,89 @@ impl StreamCuts {
         let assets = self.codex_assets();
         let dir = self.codex_dir();
         let thread = self.codex.saved.thread.clone();
-        match &ask {
-            Ask::Edit(text) => self.codex.saved.messages.push(Message { mine: true, text: text.clone(), notes: vec![], problems: vec![] }),
-            Ask::Shorts(_) => self.codex.saved.messages.push(Message { mine: true, text: "Find shorts in this video.".into(), notes: vec![], problems: vec![] }),
-            Ask::Refresh => {}
-        }
+        let (said, doing) = match &ask {
+            Ask::Edit(text) => (Some(text.clone()), "Codex is working on"),
+            Ask::Shorts(_) => (Some("Find shorts in this video.".into()), "Codex is looking for shorts in"),
+            Ask::Refresh => (None, "Transcribing"),
+        };
+        self.codex.saved.messages.extend(said.map(|text| Message { mine: true, ..Message::from_codex(text) }));
         self.codex_save();
-        let status = Arc::new(Mutex::new("Starting".to_string()));
-        let stopper = codex::Stopper::default();
+        let watch = Watch::default();
+        watch.say("Starting");
         let (send, done) = channel();
-        let (worker_status, worker_stopper, ctx) = (status.clone(), stopper.clone(), ctx.clone());
+        let running = Running { project: project.id.clone(), name: project.name.clone(), doing, started: Instant::now(), watch: watch.clone(), done };
+        let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let progress = |text: String| {
-                if let Ok(mut s) = worker_status.lock() {
-                    *s = text;
-                }
-                ctx.request_repaint();
-            };
-            let finished = work(ask, &project, &data_dir, &assets, &dir, &settings, thread, &progress, &worker_stopper);
-            let _ = send.send(finished);
+            let _ = send.send(work(ask, &project, &data_dir, &assets, &dir, &settings, thread, &watch));
             ctx.request_repaint();
         });
-        self.codex.running = Some(Running { status, started: Instant::now(), stopper, done });
+        self.codex.running = Some(running);
     }
 
-    /// Takes in what Codex sent back: an edit to carry out, shorts to show, or a fresh transcript.
+    /// Takes in what Codex made, for the project it was asked in. When another one is open by now, what changes it
+    /// waits until it's opened again (see [`Self::codex_take_held`]).
     pub(super) fn codex_poll(&mut self) {
         let Some(running) = &self.codex.running else { return };
-        let Ok(finished) = running.done.try_recv() else { return };
-        self.codex.running = None;
-        self.codex_load();
-        let say = |saved: &mut Saved, text: String, notes: Vec<String>, problems: Vec<String>| {
-            saved.messages.push(Message { mine: false, text, notes, problems })
+        let made = match running.done.try_recv() {
+            Ok(made) => made,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err("It stopped unexpectedly.".into()),
         };
-        match finished {
-            Finished::Edited { project, thread, plan, fetched, words } => {
-                if thread.is_some() {
-                    self.codex.saved.thread = thread;
+        let Some(Running { project, name, started, watch, .. }) = self.codex.running.take() else { return };
+        let here = project == self.project.id;
+        let dir = folder(&self.place.data_dir).join(&project);
+        let mut saved = if here {
+            self.codex_load();
+            std::mem::take(&mut self.codex.saved)
+        } else {
+            Saved::load(&dir)
+        };
+        // What to say about it outside the chat.
+        let mut say = None;
+        match made {
+            Ok(made) => {
+                if let Made::Edit(Edit { thread: Some(thread), .. }) = &made {
+                    saved.thread = Some(thread.clone());
                 }
-                if project != self.project.id {
-                    self.toasts.push("Codex's edit was for another project; open it and ask again".into());
-                    return;
+                if here || !made.waits() {
+                    let (message, text) = self.take_in(made);
+                    saved.messages.push(message);
+                    say = Some(if here { text.to_owned() } else { format!("{text} ({name})") });
+                } else {
+                    match hold(&dir, &made) {
+                        Ok(()) => say = Some(format!("Codex is done with {name}. Open it and what Codex made goes in.")),
+                        Err(error) => self.errors.push(format!("What Codex made for {name} couldn't be kept: {error}")),
+                    }
                 }
-                let changes = !plan.operations.is_empty() || plan.transition_for_bare_cuts.is_some();
-                let mut notes = Vec::new();
-                let mut problems = Vec::new();
+            }
+            Err(_) if watch.stopped() => {
+                saved.messages.push(Message::from_codex("Stopped. Nothing was changed."));
+                self.toasts.push(if here { "Codex has stopped".into() } else { format!("Codex has stopped ({name})") });
+            }
+            Err(error) => {
+                self.errors.push(if here { format!("Codex: {error}") } else { format!("Codex ({name}): {error}") });
+                saved.messages.push(Message { problems: vec![error], ..Message::from_codex("") });
+            }
+        }
+        if let Some(text) = say {
+            self.done.push((text, started));
+        }
+        saved.save(&dir);
+        if here {
+            self.codex.saved = saved;
+        } else if self.codex.loaded.as_ref() == Some(&project) {
+            // Its chat has changed since it was read.
+            self.codex.loaded = None;
+        }
+    }
+
+    /// Puts what Codex made into the open project. Returns what the chat says about it, and what's said outside it.
+    fn take_in(&mut self, made: Made) -> (Message, &'static str) {
+        match made {
+            Made::Edit(edit) => {
+                let changes = edit.changes();
+                let Edit { plan, fetched, words, .. } = edit;
+                let (mut notes, mut problems) = (Vec::new(), Vec::new());
                 if changes {
                     let before = self.project.clone();
                     let report = autoedit::apply(&mut self.project, &plan, &fetched, &words);
@@ -234,27 +320,53 @@ impl StreamCuts {
                     }
                     problems = report.problems;
                 }
-                say(&mut self.codex.saved, plan.reply, notes, problems);
+                let said = if changes { "Codex has edited your video. Ctrl+Z takes it back." } else { "Codex has answered" };
+                (Message { notes, problems, ..Message::from_codex(plan.reply) }, said)
             }
-            Finished::Shorts { media, result } => match result {
-                Ok(suggestions) if !suggestions.is_empty() => {
-                    let n = suggestions.len();
-                    self.boss_plan = Some(BossPlan { media_id: media, suggestions });
-                    say(&mut self.codex.saved, format!("Found {n} short{}: pick one to open it as a 9:16 project.", if n == 1 { "" } else { "s" }), vec![], vec![]);
-                }
-                Ok(_) => say(&mut self.codex.saved, "I didn't find any moments that would work as shorts.".into(), vec![], vec![]),
-                Err(e) => say(&mut self.codex.saved, String::new(), vec![], vec![e]),
-            },
-            Finished::Transcribed(result) => {
+            Made::Shorts { suggestions, .. } if suggestions.is_empty() => {
+                (Message::from_codex("I didn't find any moments that would work as shorts."), "Codex found no shorts")
+            }
+            Made::Shorts { media, suggestions } => {
+                let n = suggestions.len();
+                self.boss_plan = Some(BossPlan { media_id: media, suggestions });
+                let text = format!("Found {n} short{}: pick one to open it as a 9:16 project.", if n == 1 { "" } else { "s" });
+                (Message::from_codex(text), "Codex has found shorts")
+            }
+            Made::Transcript(words) => {
                 self.codex.words_for = None;
-                match result {
-                    Ok(n) => say(&mut self.codex.saved, format!("Transcript refreshed: {n} words. I'll use it from your next message."), vec![], vec![]),
-                    Err(e) => say(&mut self.codex.saved, String::new(), vec![], vec![e]),
-                }
+                let text = format!("Transcript refreshed: {words} words. I'll use it from your next message.");
+                (Message::from_codex(text), "The transcript has been refreshed")
             }
-            Finished::Failed(e) => say(&mut self.codex.saved, String::new(), vec![], vec![e]),
         }
+    }
+
+    /// Puts in what Codex made for this project while another one was open.
+    pub(super) fn codex_take_held(&mut self) {
+        let file = self.codex_dir().join(HELD);
+        let Some(made) = std::fs::read(&file).ok().and_then(|bytes| serde_json::from_slice::<Made>(&bytes).ok()) else { return };
+        // It only goes in once, however that goes.
+        if std::fs::remove_file(&file).is_err() {
+            return;
+        }
+        self.codex_load();
+        let (message, said) = self.take_in(made);
+        self.codex.saved.messages.push(message);
         self.codex_save();
+        self.toasts.push(said.into());
+    }
+
+    /// What Codex is doing, for the list of jobs.
+    pub(super) fn codex_job(&self) -> Option<canopy_ui::Job> {
+        let running = self.codex.running.as_ref()?;
+        let step = running.watch.step();
+        let detail = if running.watch.stopped() { "Stopping".into() } else { step.text };
+        Some(canopy_ui::Job { detail, progress: step.progress, ..canopy_ui::Job::new("codex", format!("{} {}", running.doing, running.name), running.started) })
+    }
+
+    pub(super) fn codex_stop(&mut self) {
+        if let Some(running) = &self.codex.running {
+            running.watch.stop();
+        }
     }
 
     /// The timeline's words, worked out again after an edit.
@@ -411,13 +523,16 @@ impl StreamCuts {
                     });
                     ui.add_space(6.0);
                 }
-                if let Some(running) = &self.codex.running {
-                    let status = running.status.lock().map(|s| s.clone()).unwrap_or_default();
-                    let elapsed = running.started.elapsed().as_secs();
+                if let (Some(running), Some(job)) = (&self.codex.running, self.codex_job()) {
+                    let status = job.status(Instant::now());
+                    let status = if running.project == self.project.id { status } else { format!("{}: {status}", job.title) };
                     ui.horizontal(|ui| {
                         ui.add(egui::Spinner::new());
-                        ui.label(canopy_ui::muted(format!("{status} · {}:{:02}", elapsed / 60, elapsed % 60)));
+                        ui.add(egui::Label::new(canopy_ui::muted(status)).wrap());
                     });
+                    if let Some(progress) = job.progress {
+                        ui.add(egui::ProgressBar::new(progress).desired_height(6.0).fill(color::LEAF).corner_radius(3));
+                    }
                     ctx.request_repaint_after(Duration::from_millis(500));
                 }
             });
@@ -442,8 +557,10 @@ impl StreamCuts {
         }
         ui.horizontal(|ui| {
             if let Some(running) = &self.codex.running {
-                if ui.button("Stop").clicked() {
-                    running.stopper.stop();
+                let stopped = running.watch.stopped();
+                let label = if stopped { "Stopping…" } else { "Stop" };
+                if ui.add_enabled(!stopped, egui::Button::new(label)).on_hover_text("Nothing will be changed").clicked() {
+                    running.watch.stop();
                 }
             } else {
                 let text = self.codex.input.trim().to_string();
@@ -556,25 +673,20 @@ fn work(
     dir: &std::path::Path,
     settings: &Settings,
     thread: Option<String>,
-    progress: &dyn Fn(String),
-    stopper: &codex::Stopper,
-) -> Finished {
+    watch: &Watch,
+) -> Result<Made, String> {
+    let transcribe = |needed: &[(PathBuf, Vec<(f64, f64)>)], refresh| {
+        speech::transcribe(data_dir, needed, refresh, watch).map_err(|e| format!("Couldn't transcribe: {e}"))
+    };
     match ask {
         Ask::Refresh => {
-            let needed = speech::needed(project, assets);
-            Finished::Transcribed(
-                speech::transcribe(data_dir, &needed, true, progress)
-                    .map(|_| speech::timeline_words(data_dir, project, assets).len())
-                    .map_err(|e| format!("Couldn't transcribe: {e}")),
-            )
+            transcribe(&speech::needed(project, assets), true)?;
+            Ok(Made::Transcript(speech::timeline_words(data_dir, project, assets).len()))
         }
         Ask::Edit(text) => {
             let needed = speech::needed(project, assets);
             if speech::to_do(data_dir, &needed, false) > 0.5 {
-                progress("Transcribing (only the first time)".into());
-                if let Err(e) = speech::transcribe(data_dir, &needed, false, progress) {
-                    return Finished::Failed(format!("Couldn't transcribe: {e}"));
-                }
+                transcribe(&needed, false)?;
             }
             let words = speech::timeline_words(data_dir, project, assets);
             let sounds: Vec<String> = settings
@@ -614,40 +726,32 @@ fn work(
                     services(&settings.keys)
                 )
             };
-            progress("Asking Codex".into());
-            let (thread, answer) = match codex::ask(&prompt, thread.as_deref(), &settings.model, dir, &codex::schema(), progress, stopper) {
-                Ok(answer) => answer,
-                Err(e) => return Finished::Failed(e),
-            };
-            let plan: Plan = match codex::parse(&answer) {
-                Ok(plan) => plan,
-                Err(e) => return Finished::Failed(e),
-            };
+            watch.say("Asking Codex");
+            let (thread, answer) = codex::ask(&prompt, thread.as_deref(), &settings.model, dir, &codex::schema(), watch)?;
+            let plan: Plan = codex::parse(&answer)?;
             let wants = autoedit::wants(&plan);
             let mut fetched = HashMap::new();
             for (n, (index, want, query)) in wants.iter().enumerate() {
-                progress(format!("Getting {} {}/{}: {query}", match want {
+                watch.check()?;
+                watch.say(format!("Getting {} {}/{}: {query}", match want {
                     stock::Want::Gif { .. } => "a GIF",
                     stock::Want::Picture => "a picture",
                     stock::Want::StockVideo => "a stock video",
                     stock::Want::Sound { .. } => "a sound",
                 }, n + 1, wants.len()));
-                let result = stock::find(*want, query, &settings.keys, assets)
+                let result = stock::find(*want, query, &settings.keys, assets, watch)
                     .and_then(|found| crate::ffmpeg::probe(&found.path).map(|media| (media, found.credit)));
                 fetched.insert(*index, result);
             }
-            Finished::Edited { project: project.id.clone(), thread, plan, fetched, words }
+            // Stopped, it changes nothing, however far it had got.
+            watch.check()?;
+            Ok(Made::Edit(Edit { thread, plan, fetched, words }))
         }
         Ask::Shorts(media_id) => {
-            let Some(media) = project.media(&media_id) else {
-                return Finished::Failed("That video isn't in the project any more.".into());
-            };
+            let media = project.media(&media_id).ok_or("That video isn't in the project any more.")?;
             let needed = vec![(media.path.clone(), vec![(0.0, media.duration)])];
             if speech::to_do(data_dir, &needed, false) > 0.5 {
-                progress("Transcribing the whole video (only the first time)".into());
-                if let Err(e) = speech::transcribe(data_dir, &needed, false, progress) {
-                    return Finished::Failed(format!("Couldn't transcribe: {e}"));
-                }
+                transcribe(&needed, false)?;
             }
             // Its words in source seconds: a clip of all of it, on its own.
             let mut whole = Project::new("shorts");
@@ -665,26 +769,23 @@ fn work(
                 media.duration,
                 lines.join("\n")
             );
-            progress("Asking Codex for shorts".into());
+            watch.say("Asking Codex for shorts");
             #[derive(Deserialize)]
             struct Shorts {
                 shorts: Vec<Suggestion>,
             }
-            let result = codex::ask(&prompt, None, &settings.model, &dir.join("shorts"), &codex::shorts_schema(), progress, stopper)
-                .and_then(|(_, text)| codex::parse::<Shorts>(&text))
-                .map(|found| {
-                    found
-                        .shorts
-                        .into_iter()
-                        .filter_map(|mut s| {
-                            s.start_seconds = s.start_seconds.max(0.0);
-                            s.end_seconds = s.end_seconds.min(media.duration);
-                            let length = s.end_seconds - s.start_seconds;
-                            ((4.0..=92.0).contains(&length) && !s.title.trim().is_empty()).then_some(s)
-                        })
-                        .collect()
-                });
-            Finished::Shorts { media: media_id, result }
+            let (_, text) = codex::ask(&prompt, None, &settings.model, &dir.join("shorts"), &codex::shorts_schema(), watch)?;
+            let suggestions = codex::parse::<Shorts>(&text)?
+                .shorts
+                .into_iter()
+                .filter_map(|mut s| {
+                    s.start_seconds = s.start_seconds.max(0.0);
+                    s.end_seconds = s.end_seconds.min(media.duration);
+                    let length = s.end_seconds - s.start_seconds;
+                    ((4.0..=92.0).contains(&length) && !s.title.trim().is_empty()).then_some(s)
+                })
+                .collect();
+            Ok(Made::Shorts { media: media_id, suggestions })
         }
     }
 }
@@ -709,9 +810,8 @@ mod live {
             keys: Keys { sounds: std::env::var_os("STREAMCUTS_CODEX_CHECK_SOUNDS").map(PathBuf::from), ..Keys::default() },
             model: codex::DEFAULT_MODEL.into(),
         };
-        let progress = |s: String| println!("  {s}");
-        let finished = work(Ask::Edit(FULL_EDIT.into()), &project, &data, &out.join("assets"), &out.join("codex"), &settings, None, &progress, &codex::Stopper::default());
-        let Finished::Edited { plan, fetched, words, thread, .. } = finished else { panic!("not an edit") };
+        let made = work(Ask::Edit(FULL_EDIT.into()), &project, &data, &out.join("assets"), &out.join("codex"), &settings, None, &Watch::default()).unwrap();
+        let Made::Edit(Edit { plan, fetched, words, thread }) = made else { panic!("not an edit") };
         println!("thread {thread:?}, {} words\nreply: {}\n{} operations", words.len(), plan.reply, plan.operations.len());
         for op in &plan.operations {
             println!("  {:?} start {:?} end {:?} {:?} {:?} {:?}", op.kind, op.start, op.end, op.query, op.text, op.style);
@@ -732,10 +832,24 @@ mod tests {
     use crate::codex::{Kind, Op};
     use crate::project::Attributes;
 
-    struct TestHost;
+    /// Keeps what it's told.
+    #[derive(Default)]
+    struct TestHost {
+        toasts: Vec<String>,
+        done: Vec<String>,
+        errors: Vec<String>,
+    }
     impl Host for TestHost {
-        fn toast(&mut self, _: String) {}
+        fn toast(&mut self, text: String) {
+            self.toasts.push(text);
+        }
         fn exported(&mut self, _: PathBuf) {}
+        fn done(&mut self, text: String, _: Instant) {
+            self.done.push(text);
+        }
+        fn error(&mut self, text: String) {
+            self.errors.push(text);
+        }
     }
 
     fn frame(app: &mut StreamCuts, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<egui::epaint::ClippedShape> {
@@ -744,9 +858,153 @@ mod tests {
             events,
             ..Default::default()
         };
-        let mut output = ctx.run_ui(input, |ui| app.ui(ui, &mut TestHost));
+        let mut host = TestHost::default();
+        app.tick(ctx, &mut host);
+        let mut output = ctx.run_ui(input, |ui| app.ui(ui, &mut host));
         output.textures_delta.clear();
         output.shapes
+    }
+
+    fn title(text: &str) -> Op {
+        Op { kind: Kind::Title, clip: None, start: Some(1.0), end: Some(3.0), query: None, text: Some(text.into()), style: None, x: None, y: None, size: None, value: None, sticker: None }
+    }
+
+    /// An edit that adds a title (or with none, just an answer).
+    fn edit(reply: &str, title_text: Option<&str>) -> Made {
+        let plan = Plan { reply: reply.into(), operations: title_text.map(title).into_iter().collect(), transition_for_bare_cuts: None };
+        Made::Edit(Edit { thread: Some("thread-1".into()), plan, fetched: HashMap::new(), words: Vec::new() })
+    }
+
+    /// Codex at work on the open project, and how it sends what it makes.
+    fn busy(app: &mut StreamCuts) -> (Watch, std::sync::mpsc::Sender<Result<Made, String>>) {
+        let (send, done) = channel();
+        let watch = Watch::default();
+        watch.say("Asking Codex");
+        let (project, name) = (app.project.id.clone(), app.project.name.clone());
+        app.codex.running = Some(Running { project, name, doing: "Codex is working on", started: Instant::now(), watch: watch.clone(), done });
+        (watch, send)
+    }
+
+    /// StreamCuts with two saved projects, the first open.
+    fn two_projects(name: &str) -> (PathBuf, StreamCuts, egui::Context, [Project; 2]) {
+        let dir = std::env::temp_dir().join(format!("streamcuts-codex-{name}-{}", crate::project::new_id()));
+        let place = Place { space: None, projects_dir: dir.join("projects"), data_dir: dir.join("data"), exports_dir: dir.join("exports") };
+        let ctx = egui::Context::default();
+        let mut app = StreamCuts::new(place, &ctx);
+        let projects = ["First", "Second"].map(|name| {
+            let mut project = Project::new(name);
+            project.add_media(Media {
+                id: "m".into(),
+                path: dir.join("missing.mp4"),
+                name: "m".into(),
+                kind: MediaKind::Video,
+                duration: 8.0,
+                width: 1920,
+                height: 1080,
+                has_audio: true,
+                frame_rate: 30.0,
+                attributes: Attributes::default(),
+            });
+            storage::save(&app.place.projects_dir, &mut project).unwrap();
+            project
+        });
+        app.open(projects[0].clone());
+        (dir, app, ctx, projects)
+    }
+
+    #[test]
+    fn an_edit_waits_for_its_project_to_be_opened_again() {
+        let (dir, mut app, ctx, [first, second]) = two_projects("held");
+        let mut host = TestHost::default();
+        let (_, send) = busy(&mut app);
+        app.codex_toggle();
+        app.open(second.clone());
+        let job = app.jobs().remove(0);
+        assert_eq!((job.title.as_str(), job.detail.as_str(), job.stops), ("Codex is working on First", "Asking Codex", true));
+        let shown = texts(&frame(&mut app, &ctx, Vec::new()));
+        assert!(shown.contains("Codex is working on First: Asking Codex"), "{shown}");
+        send.send(Ok(edit("Added a title.", Some("Day one")))).unwrap();
+        app.tick(&ctx, &mut host);
+        assert!(app.jobs().is_empty() && app.project.titles.is_empty() && app.codex.saved.messages.is_empty(), "the one that's open is left alone");
+        assert_eq!(host.done, ["Codex is done with First. Open it and what Codex made goes in."]);
+
+        // Even in a StreamCuts that's started later. It goes in once, as one step.
+        drop(app);
+        let place = Place { space: None, projects_dir: dir.join("projects"), data_dir: dir.join("data"), exports_dir: dir.join("exports") };
+        let mut app = StreamCuts::new(place, &ctx);
+        let id = first.id.clone();
+        if app.project.id != id {
+            app.open(first.clone());
+        }
+        let mut host = TestHost::default();
+        app.tick(&ctx, &mut host);
+        assert_eq!(app.project.titles.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(), ["Day one"]);
+        assert_eq!(host.toasts, ["Codex has edited your video. Ctrl+Z takes it back."]);
+        assert_eq!(app.codex.saved.messages.last().unwrap().text, "Added a title.");
+        assert_eq!(app.codex.saved.thread.as_deref(), Some("thread-1"));
+        assert!(app.history.undo(&mut app.project) && app.project.titles.is_empty());
+        app.save().unwrap();
+        app.open(second);
+        app.open(storage::load(&storage::find(&app.place.projects_dir, &id).unwrap()).unwrap());
+        assert!(app.project.titles.is_empty(), "only once");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_answer_goes_into_the_chat_it_was_asked_in() {
+        let (dir, mut app, ctx, [first, second]) = two_projects("answer");
+        app.codex_toggle();
+        app.codex.saved.messages.push(Message { mine: true, ..Message::from_codex("How long is it?") });
+        app.codex_save();
+        let (_, send) = busy(&mut app);
+        // Nobody looks at the second one's chat, so the first one's is still the one that was read.
+        app.codex_toggle();
+        app.open(second);
+        send.send(Ok(edit("Eight seconds.", None))).unwrap();
+        let mut host = TestHost::default();
+        app.tick(&ctx, &mut host);
+        assert_eq!(host.done, ["Codex has answered (First)"]);
+        app.open(first);
+        app.codex_toggle();
+        let said: Vec<&str> = app.codex.saved.messages.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(said, ["How long is it?", "Eight seconds."]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stopping_codex_changes_nothing_and_failures_stay_up() {
+        let (dir, mut app, ctx, _) = two_projects("stopped");
+        let mut host = TestHost::default();
+        let (watch, send) = busy(&mut app);
+        app.stop_job("codex");
+        assert!(watch.stopped());
+        assert_eq!(app.jobs()[0].detail, "Stopping");
+        send.send(Err("Couldn't transcribe: Stopped.".into())).unwrap();
+        app.tick(&ctx, &mut host);
+        assert_eq!((host.toasts.as_slice(), host.errors.len()), (["Codex has stopped".to_owned()].as_slice(), 0));
+        assert_eq!(app.codex.saved.messages.last().unwrap().text, "Stopped. Nothing was changed.");
+
+        let (_, send) = busy(&mut app);
+        send.send(Err("Codex failed: no more credits".into())).unwrap();
+        app.tick(&ctx, &mut host);
+        let (_, send) = busy(&mut app);
+        // Its thread went without a word.
+        drop(send);
+        app.tick(&ctx, &mut host);
+        assert_eq!(host.errors, ["Codex: Codex failed: no more credits", "Codex: It stopped unexpectedly."]);
+        assert!(app.jobs().is_empty() && app.codex.saved.messages.iter().all(|m| !m.mine));
+
+        // Stopped before it has even begun, it doesn't listen, ask or edit.
+        let stopped = Watch::default();
+        stopped.stop();
+        let settings = Settings::default();
+        for ask in [Ask::Edit("Cut the silence".into()), Ask::Refresh, Ask::Shorts("m".into())] {
+            let mut project = app.project.clone();
+            project.place("m", Some(0), 0.0).unwrap();
+            let made = work(ask, &project, &dir.join("data"), &dir.join("assets"), &dir.join("codex"), &settings, None, &stopped);
+            assert!(made.err().unwrap().contains(crate::watch::STOPPED));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn texts(shapes: &[egui::epaint::ClippedShape]) -> String {
@@ -813,19 +1071,10 @@ mod tests {
         frame(&mut app, &ctx, click(back));
         assert!(!app.codex.show_settings);
         // What Codex sends back is carried out, said in the chat, and undone in one go.
-        let (send, done) = channel();
-        app.codex.running = Some(Running { status: Arc::new(Mutex::new("Asking Codex".into())), started: Instant::now(), stopper: codex::Stopper::default(), done });
+        let (_, send) = busy(&mut app);
         let shown = texts(&frame(&mut app, &ctx, Vec::new()));
         assert!(shown.contains("Asking Codex"), "the status shows:\n{shown}");
-        let title = Op { kind: Kind::Title, clip: None, start: Some(1.0), end: Some(3.0), query: None, text: Some("Day one".into()), style: None, x: None, y: None, size: None, value: None, sticker: None };
-        send.send(Finished::Edited {
-            project: app.project.id.clone(),
-            thread: Some("thread-1".into()),
-            plan: Plan { reply: "Added a title.".into(), operations: vec![title], transition_for_bare_cuts: None },
-            fetched: HashMap::new(),
-            words: Vec::new(),
-        })
-        .unwrap();
+        send.send(Ok(edit("Added a title.", Some("Day one")))).unwrap();
         let shown = texts(&frame(&mut app, &ctx, Vec::new()));
         assert!(app.codex.running.is_none());
         assert_eq!(app.project.titles.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(), ["Day one"]);

@@ -8,10 +8,10 @@
 use crate::cache;
 use crate::ffmpeg;
 use crate::project::{MediaKind, Project, TrackKind};
+use crate::transcribe;
+use crate::watch::Watch;
 use serde::{Deserialize, Serialize};
-use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 
 const SCRIPT: &str = include_str!("speech.py");
 /// Stretches are transcribed in pieces of at most this many seconds.
@@ -135,132 +135,131 @@ pub fn to_do(data_dir: &Path, needed: &[(PathBuf, Vec<(f64, f64)>)], refresh: bo
         .sum()
 }
 
-/// Works out the words of whatever of `needed` isn't known yet (all of it, forgetting what was, when `refresh`), in one
-/// run of the speech model. `progress` hears how far it got. Blocking and slow: run it off the UI thread.
-pub fn transcribe(
-    data_dir: &Path,
-    needed: &[(PathBuf, Vec<(f64, f64)>)],
-    refresh: bool,
-    progress: &dyn Fn(String),
-) -> Result<(), String> {
+/// A stretch of a file to work out.
+struct Piece {
+    path: PathBuf,
+    from: f64,
+    to: f64,
+}
+
+impl Piece {
+    /// Where its sound begins in the file, with the padding before it.
+    fn sound_from(&self) -> f64 {
+        (self.from - PAD).max(0.0)
+    }
+}
+
+/// How much of `pieces` has been heard (0 to 1): all of the first `done` of them, and `at` seconds into the next one's
+/// sound.
+fn listened(pieces: &[Piece], done: usize, at: f64) -> f32 {
+    let length = |piece: &Piece| piece.to - piece.from;
+    let total: f64 = pieces.iter().map(length).sum();
+    let heard: f64 = pieces.iter().take(done).map(length).sum();
+    let now = pieces.get(done).map_or(0.0, |piece| (at - (piece.from - piece.sound_from())).clamp(0.0, length(piece)));
+    ((heard + now) / total.max(1e-9)) as f32
+}
+
+/// Works out the words of whatever of `needed` isn't known yet (all of it when `refresh`), in one run of the speech
+/// model. Each piece is kept as it's done, so stopping it keeps those. Blocking and slow: run it off the UI thread.
+pub fn transcribe(data_dir: &Path, needed: &[(PathBuf, Vec<(f64, f64)>)], refresh: bool, watch: &Watch) -> Result<(), String> {
+    let _turn = transcribe::turn(watch)?;
+    // Looked up once it's our turn: what went before may have been some of the same.
+    let pieces: Vec<Piece> = needed
+        .iter()
+        .flat_map(|(path, wanted)| {
+            let covered = if refresh { Vec::new() } else { heard(data_dir, path).covered };
+            missing(wanted, &covered).into_iter().map(|(from, to)| Piece { path: path.clone(), from, to })
+        })
+        .collect();
+    if pieces.is_empty() {
+        return Ok(());
+    }
     let work = std::env::temp_dir().join(format!("streamcuts-speech-{}", crate::project::new_id()));
     std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
-    let result = transcribe_in(&work, data_dir, needed, refresh, progress);
+    let result = transcribe_in(&work, data_dir, &pieces, watch);
     let _ = std::fs::remove_dir_all(&work);
     result
 }
 
-fn transcribe_in(
-    work: &Path,
-    data_dir: &Path,
-    needed: &[(PathBuf, Vec<(f64, f64)>)],
-    refresh: bool,
-    progress: &dyn Fn(String),
-) -> Result<(), String> {
-    // What to cut out of which file: (file, its words so far, the pieces).
-    let mut plan = Vec::new();
-    for (path, wanted) in needed {
-        let mut known = if refresh { Heard::default() } else { heard(data_dir, path) };
-        if refresh {
-            known.covered.clear();
-        }
-        let pieces = missing(wanted, &known.covered);
-        if !pieces.is_empty() {
-            plan.push((path.clone(), known, pieces));
-        }
-    }
-    if plan.is_empty() {
-        return Ok(());
-    }
-    let total: usize = plan.iter().map(|(_, _, p)| p.len()).sum();
+fn transcribe_in(work: &Path, data_dir: &Path, pieces: &[Piece], watch: &Watch) -> Result<(), String> {
     let mut manifest = Vec::new();
-    let mut n = 0;
-    for (path, _, pieces) in &plan {
-        for &(a, b) in pieces {
-            progress(format!("Getting the sound out ({}/{total})", n + 1));
-            let from = (a - PAD).max(0.0);
-            let wav = work.join(format!("{n}.wav"));
-            let cut = ffmpeg::command(&ffmpeg::ffmpeg())
+    for (n, piece) in pieces.iter().enumerate() {
+        watch.say(if pieces.len() > 1 { format!("Getting the sound out ({} of {})", n + 1, pieces.len()) } else { "Getting the sound out".into() });
+        let from = piece.sound_from();
+        let wav = work.join(format!("{n}.wav"));
+        let cut = watch.run(
+            ffmpeg::command(&ffmpeg::ffmpeg())
                 .args(["-v", "error", "-y", "-ss", &format!("{from:.3}")])
                 .arg("-i")
-                .arg(path)
-                .args(["-t", &format!("{:.3}", b + PAD - from), "-vn", "-ac", "1", "-ar", "16000"])
-                .arg(&wav)
-                .output()
-                .map_err(|e| format!("FFmpeg couldn't start ({e})."))?;
-            if !cut.status.success() || !wav.is_file() {
-                return Err(format!("Couldn't get the sound out of {}.", path.display()));
-            }
-            manifest.push(serde_json::json!({"wav": wav, "out": work.join(format!("{n}.json"))}));
-            n += 1;
+                .arg(&piece.path)
+                .args(["-t", &format!("{:.3}", piece.to + PAD - from), "-vn", "-ac", "1", "-ar", "16000"])
+                .arg(&wav),
+            "",
+            |e| format!("FFmpeg couldn't start ({e})."),
+            |_| (),
+        )?;
+        if !cut.worked || !wav.is_file() {
+            return Err(format!("Couldn't get the sound out of {}.", piece.path.display()));
         }
+        manifest.push(serde_json::json!({"wav": wav, "out": work.join(format!("{n}.json"))}));
     }
     let script = work.join("speech.py");
     std::fs::write(&script, SCRIPT).map_err(|e| e.to_string())?;
     let list = work.join("manifest.json");
     std::fs::write(&list, serde_json::to_vec(&manifest).unwrap()).map_err(|e| e.to_string())?;
-    progress(format!("Listening (0/{total}); the speech model is loading"));
-    let mut child = ffmpeg::command(&crate::transcribe::python())
-        .arg(&script)
-        .arg(&list)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("Python couldn't start ({e}). Install Python with faster-whisper, or set STREAMCUTS_PYTHON."))?;
-    let stderr = child.stderr.take().unwrap();
-    let errors = std::thread::spawn(move || {
-        let mut text = String::new();
-        let _ = std::io::Read::read_to_string(&mut BufReader::new(stderr), &mut text);
-        text
-    });
-    let mut finished = 0;
-    for line in BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok) {
-        if line.contains("\"done\"") {
-            finished += 1;
-            let on = if line.contains("\"cuda\"") { "graphics card" } else { "processor" };
-            progress(format!("Listening ({finished}/{total}, on the {on})"));
-        }
-    }
-    let status = child.wait().map_err(|e| e.to_string())?;
-    let errors = errors.join().unwrap_or_default();
-    if !status.success() {
-        let last = errors.lines().filter(|l| !l.trim().is_empty()).last().unwrap_or("no details");
-        return Err(format!("The speech model failed: {last}"));
-    }
-    // Each piece's words, back in source seconds, into its file's cache entry.
-    let mut n = 0;
-    for (path, mut known, pieces) in plan {
-        for (a, b) in pieces {
-            let from = (a - PAD).max(0.0);
-            let out = work.join(format!("{n}.json"));
-            n += 1;
-            #[derive(Deserialize)]
-            struct Out {
-                words: Vec<(f64, f64, String)>,
-                #[serde(default)]
-                noises: Vec<(f64, f64)>,
+    watch.say("Loading the speech model");
+    let (mut done, mut unkept) = (0, None);
+    let ran = watch.run(ffmpeg::command(&transcribe::python()).arg(&script).arg(&list), "", transcribe::no_python, |line| {
+        let Ok(said) = serde_json::from_str::<serde_json::Value>(line) else { return };
+        if let Some(device) = said["ready"].as_str() {
+            watch.say(if device == "cuda" { "Listening, on the graphics card" } else { "Listening, on the processor" });
+            watch.progress(listened(pieces, done, 0.0));
+        } else if let Some(at) = said["heard"].as_f64() {
+            watch.progress(listened(pieces, done, at));
+        } else if let Some(piece) = said["done"].as_u64().and_then(|n| pieces.get(n as usize)) {
+            if let Err(error) = keep(data_dir, piece, &work.join(format!("{done}.json"))) {
+                unkept = Some(error);
             }
-            let words: Out = serde_json::from_slice(&std::fs::read(&out).map_err(|e| e.to_string())?)
-                .map_err(|e| format!("The speech model said something unexpected ({e})."))?;
-            // Words whose middle is in the piece (the padding's words belong to the pieces either side).
-            let outside = |w: &Spoken| (w.start + w.end) / 2.0 < a || (w.start + w.end) / 2.0 >= b;
-            known.words.retain(outside);
-            known.noises.retain(outside);
-            let inside = |(s, e, text): (f64, f64, String)| {
-                let (s, e) = (from + s, from + e);
-                let middle = (s + e) / 2.0;
-                (middle >= a && middle < b).then_some(Spoken { start: s, end: e, text })
-            };
-            known.words.extend(words.words.into_iter().filter_map(inside));
-            known.noises.extend(words.noises.into_iter().map(|(s, e)| (s, e, String::new())).filter_map(inside));
-            known.covered.push((a, b));
+            done += 1;
+            watch.progress(listened(pieces, done, 0.0));
         }
-        known.words.sort_by(|x, y| x.start.total_cmp(&y.start));
-        known.noises.sort_by(|x, y| x.start.total_cmp(&y.start));
-        known.covered = merge(known.covered, 0.01);
-        if let Some(e) = entry(data_dir, &path) {
-            cache::write(&e, &serde_json::to_vec(&known).unwrap());
-        }
+    })?;
+    match unkept {
+        _ if !ran.worked => Err(format!("The speech model failed: {}", ran.complaint().unwrap_or("no details"))),
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+/// Adds what the speech model heard in a piece (in `out`) to what's known of its file.
+fn keep(data_dir: &Path, piece: &Piece, out: &Path) -> Result<(), String> {
+    #[derive(Deserialize)]
+    struct Out {
+        words: Vec<(f64, f64, String)>,
+        #[serde(default)]
+        noises: Vec<(f64, f64)>,
+    }
+    let out: Out = serde_json::from_slice(&std::fs::read(out).map_err(|e| e.to_string())?)
+        .map_err(|e| format!("The speech model said something unexpected ({e})."))?;
+    let (a, b, from) = (piece.from, piece.to, piece.sound_from());
+    let mut known = heard(data_dir, &piece.path);
+    // Words whose middle is in the piece (the padding's words belong to the pieces either side).
+    let outside = |w: &Spoken| (w.start + w.end) / 2.0 < a || (w.start + w.end) / 2.0 >= b;
+    known.words.retain(outside);
+    known.noises.retain(outside);
+    let inside = |(s, e, text): (f64, f64, String)| {
+        let (s, e) = (from + s, from + e);
+        let middle = (s + e) / 2.0;
+        (middle >= a && middle < b).then_some(Spoken { start: s, end: e, text })
+    };
+    known.words.extend(out.words.into_iter().filter_map(inside));
+    known.noises.extend(out.noises.into_iter().map(|(s, e)| (s, e, String::new())).filter_map(inside));
+    known.covered.push((a, b));
+    known.words.sort_by(|x, y| x.start.total_cmp(&y.start));
+    known.noises.sort_by(|x, y| x.start.total_cmp(&y.start));
+    known.covered = merge(known.covered, 0.01);
+    if let Some(e) = entry(data_dir, &piece.path) {
+        cache::write(&e, &serde_json::to_vec(&known).unwrap());
     }
     Ok(())
 }
@@ -328,6 +327,43 @@ mod tests {
         assert_eq!(missing(&[(0.0, 10.0)], &[(0.0, 9.8)]), Vec::<(f64, f64)>::new(), "a sliver is let go");
         assert_eq!(missing(&[(0.0, 1300.0)], &[]).len(), 3, "ten-minute pieces");
         assert_eq!(merge(vec![(5.0, 6.0), (0.0, 2.0), (2.3, 3.0)], 0.5), vec![(0.0, 3.0), (5.0, 6.0)]);
+    }
+
+    #[test]
+    fn each_piece_is_kept_as_its_done_and_counts_towards_the_whole() {
+        let dir = std::env::temp_dir().join(format!("streamcuts-pieces-{}", crate::project::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("talk.mp4");
+        std::fs::write(&file, b"not really a video").unwrap();
+        let piece = |from, to| Piece { path: file.clone(), from, to };
+        let pieces = [piece(0.0, 100.0), piece(300.0, 600.0)];
+        assert_eq!((listened(&pieces, 0, 0.0), listened(&pieces, 1, 0.0), listened(&pieces, 2, 0.0)), (0.0, 0.25, 1.0));
+        assert_eq!(listened(&pieces, 0, 50.0), 0.125, "the first has no padding before it");
+        assert_eq!(listened(&pieces, 1, PAD + 150.0), 0.625, "the second does");
+        assert_eq!(listened(&pieces, 1, 9999.0), 1.0);
+
+        // The old words of a piece that's heard again go; those around it stay, as does what's known of the rest.
+        let word = |t: f64, text: &str| Spoken { start: t, end: t + 0.5, text: text.into() };
+        let known = Heard { covered: vec![(290.0, 700.0)], words: vec![word(295.0, "before"), word(310.0, "old"), word(650.0, "after")], noises: vec![] };
+        cache::write(&entry(&dir, &file).unwrap(), &serde_json::to_vec(&known).unwrap());
+        let out = dir.join("1.json");
+        std::fs::write(&out, r#"{"words":[[0.2,0.6,"padding"],[5.0,5.5,"new"]],"noises":[[20.0,21.0]]}"#).unwrap();
+        keep(&dir, &pieces[1], &out).unwrap();
+        let now = heard(&dir, &file);
+        let words: Vec<(f64, &str)> = now.words.iter().map(|w| (w.start, w.text.as_str())).collect();
+        assert_eq!(words, [(295.0, "before"), (304.0, "new"), (650.0, "after")]);
+        assert_eq!((now.covered.as_slice(), now.noises[0].start), ([(290.0, 700.0)].as_slice(), 319.0));
+        assert!(keep(&dir, &pieces[0], &dir.join("missing.json")).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stopped_before_it_starts_it_does_nothing() {
+        let watch = Watch::default();
+        watch.stop();
+        let needed = [(PathBuf::from("Z:/nowhere.mp4"), vec![(0.0, 60.0)])];
+        assert_eq!(transcribe(&std::env::temp_dir(), &needed, false, &watch).unwrap_err(), crate::watch::STOPPED);
+        assert_eq!(watch.step().text, "", "it didn't get to the sound");
     }
 
     #[test]

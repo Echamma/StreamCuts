@@ -54,6 +54,13 @@ pub fn save(dir: &Path, project: &mut Project) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+/// Saves a project that isn't the open one into its file, leaving when it was last worked on (StreamCuts opens the
+/// latest one).
+pub fn rewrite(file: &Path, project: &Project) -> Result<(), String> {
+    let json = serde_json::to_vec_pretty(project).map_err(|e| e.to_string())?;
+    write_atomic(file, &json).map_err(|e| e.to_string())
+}
+
 fn clock(seconds: f64) -> String {
     let s = seconds.round() as u64;
     format!("{}:{:02}", s / 60, s % 60)
@@ -98,6 +105,11 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].name, "Final trailer");
         assert_eq!(load(&dir.join(&listed[0].id)).unwrap().id, project.id);
+        // Changed while it's closed, it's still as old as when it was last worked on.
+        let mut closed = load(&first).unwrap();
+        closed.name = "Changed".into();
+        rewrite(&first, &closed).unwrap();
+        assert_eq!((list(&dir)[0].name.as_str(), list(&dir)[0].saved_at), ("Changed", project.saved_at));
         fs::remove_dir_all(dir).unwrap();
     }
 }

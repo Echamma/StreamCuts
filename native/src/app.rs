@@ -15,7 +15,8 @@ use crate::project::{
 };
 use crate::storage;
 use crate::timeline::{Looks, MediaDrag, Timeline, timecode};
-use crate::worker::{Done, Job, Worker};
+use crate::transcribe::Speech;
+use crate::worker::{Done, Job, Work, Worker};
 use canopy_ui::canopy_core::files::Kind;
 use canopy_ui::{
     CanopyApp, Host, Icon, Mood, Place, Receipt, SharedFile, color, font, icon, icon_button,
@@ -28,13 +29,18 @@ use egui::{
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+#[path = "background.rs"]
+mod background;
 #[path = "codex_panel.rs"]
 mod codex_panel;
+#[path = "export_panel.rs"]
+mod export_panel;
 #[path = "forma_templates.rs"]
 mod forma_templates;
+
+use background::TaskKind;
 
 const BIN_WIDTH: f32 = 250.0;
 /// Below this width (half of a split Canopy window) the toolbar folds its text buttons into icons.
@@ -67,16 +73,11 @@ pub struct StreamCuts {
     edited_at: Option<Instant>,
     worker: Worker,
     looks: Looks,
-    /// Transcriptions still running.
-    transcribing: usize,
+    /// Long work (captions, proxies and so on), and the last one's number.
+    tasks: Vec<background::Task>,
+    last_task: u64,
     /// Codex, the editor: its chat panel and whatever it's working on.
     codex: codex_panel::CodexPanel,
-    /// Media whose scenes are being found.
-    scene_jobs: Vec<String>,
-    /// Media whose editing proxy is being made.
-    proxy_jobs: Vec<String>,
-    /// Clips whose action is being followed (auto-reframe).
-    focus_jobs: Vec<String>,
     boss_plan: Option<BossPlan>,
     /// Typing in a caption: one undo step for the whole edit.
     caption_typing: bool,
@@ -111,17 +112,20 @@ pub struct StreamCuts {
     audio: Audio,
     playhead: f64,
     timeline: Timeline,
-    export: Option<Export>,
-    /// Renders waiting their turn (the web StreamCuts' render queue), the one rendering now (its id), your saved
-    /// presets, and the Deliver window with the name for a new preset.
+    /// Exports, oldest first (they render one after another); the one rendering now; your own presets; and the Export
+    /// window.
     queue: Vec<Queued>,
-    rendering: Option<String>,
+    rendering: Option<background::Rendering>,
     presets: Vec<Preset>,
-    show_deliver: bool,
-    preset_name: String,
+    export_window: export_panel::ExportWindow,
     show_projects: bool,
+    /// For the host: what there is to say, work that's done (and when it began), what went wrong, and new exports.
     toasts: Vec<String>,
+    done: Vec<(String, Instant)>,
+    errors: Vec<String>,
     exported: Vec<PathBuf>,
+    /// Saving didn't work last time, which has been said.
+    unsaved: bool,
     /// The Commands window (F1): its search and which row the arrow keys are on.
     palette: Option<Palette>,
     /// Enter asked for the Clip menu: open it, then put the keyboard on its first field.
@@ -310,11 +314,9 @@ impl StreamCuts {
             edited_at: None,
             worker: Worker::new(ctx.clone()),
             looks: Looks::default(),
-            transcribing: 0,
+            tasks: Vec::new(),
+            last_task: 0,
             codex: Default::default(),
-            scene_jobs: Vec::new(),
-            proxy_jobs: Vec::new(),
-            focus_jobs: Vec::new(),
             boss_plan: None,
             caption_typing: false,
             media_search: String::new(),
@@ -338,15 +340,16 @@ impl StreamCuts {
             audio: Audio::default(),
             playhead: 0.0,
             timeline: Timeline::default(),
-            export: None,
             queue: Vec::new(),
             rendering: None,
             presets,
-            show_deliver: false,
-            preset_name: String::new(),
+            export_window: Default::default(),
             show_projects: false,
             toasts: Vec::new(),
+            done: Vec::new(),
+            errors: Vec::new(),
             exported: Vec::new(),
+            unsaved: false,
             palette: None,
             open_clip_menu: false,
             to_folio: None,
@@ -359,6 +362,7 @@ impl StreamCuts {
             speed_dialog: None,
         };
         app.request_looks();
+        app.codex_take_held();
         app
     }
 
@@ -420,8 +424,12 @@ impl StreamCuts {
         self.edited_at = Some(Instant::now());
     }
 
-    fn open(&mut self, project: Project) {
-        let _ = self.save();
+    /// Opens a project, once the one that's open is saved. False when that can't be, so it stays open.
+    fn open(&mut self, project: Project) -> bool {
+        if let Err(error) = self.save() {
+            self.errors.push(format!("{} couldn't be saved, so it's still open: {error}", self.project.name));
+            return false;
+        }
         self.project = project;
         self.forma_templates.clear();
         self.forma_bounds.clear();
@@ -433,6 +441,8 @@ impl StreamCuts {
         self.pause();
         self.reset_preview();
         self.request_looks();
+        self.codex_take_held();
+        true
     }
 
     fn import(&mut self, files: Vec<PathBuf>, at: f64, track: Option<usize>, dropped: bool) {
@@ -476,7 +486,7 @@ impl StreamCuts {
                             self.request_looks();
                             self.edited();
                         }
-                        Err(error) => self.toasts.push(error),
+                        Err(error) => self.errors.push(error),
                     }
                 }
                 Done::Looped(id, Some((length, rate))) => {
@@ -515,109 +525,15 @@ impl StreamCuts {
                     self.looks.filmstrips.insert(id, strip);
                 }
                 Done::Waveform(_, Err(_)) | Done::Filmstrip(_, Err(_)) => {}
-                Done::Captions { from, to, result } => {
-                    self.transcribing = self.transcribing.saturating_sub(1);
-                    match result {
-                        Ok(captions) => {
-                            let count = captions.len();
-                            self.history.record(&self.project);
-                            self.project.add_captions(from, to, captions);
-                            self.edited();
-                            self.toasts.push(if count == 0 {
-                                "No speech found for captions".into()
-                            } else {
-                                format!(
-                                    "Added {count} caption{}",
-                                    if count == 1 { "" } else { "s" }
-                                )
-                            });
-                        }
-                        Err(error) => self.toasts.push(error),
-                    }
-                }
-                Done::Loudness {
-                    clip,
-                    normalize,
-                    result,
-                } => match result {
-                    Ok(lufs) => {
-                        let volume = self.project.clip(&clip).map_or(1.0, |c| c.volume as f64);
-                        // The measure is of the source; the clip plays it at its volume.
-                        let heard = lufs + 20.0 * volume.max(1e-6).log10();
-                        if normalize {
-                            // To -14 LUFS, within what the volume slider allows (0-200 %).
-                            let target =
-                                (volume * 10f64.powf((-14.0 - heard) / 20.0)).clamp(0.0, 2.0);
-                            self.history.record(&self.project);
-                            if let Some(c) = self.project.clip_mut(&clip) {
-                                c.volume = target as f32;
-                            }
-                            self.edited();
-                            self.toasts.push(format!(
-                                "Was {heard:.1} LUFS; volume set to {:.0} %",
-                                target * 100.0
-                            ));
-                        } else {
-                            self.toasts.push(format!(
-                                "This clip plays at {heard:.1} LUFS (social apps play at -14)"
-                            ));
-                        }
-                    }
-                    Err(error) => self.toasts.push(error),
-                },
-                Done::Focus { clip, result } => {
-                    self.focus_jobs.retain(|id| id != &clip);
-                    match result {
-                        Ok(track) => {
-                            self.history.record(&self.project);
-                            if let Some(c) = self.project.clip_mut(&clip) {
-                                if c.framing == Framing::Fit {
-                                    c.framing = Framing::Fill { x: 0.5, y: 0.5 };
-                                }
-                                c.follow = track;
-                            }
-                            self.edited();
-                            self.toasts
-                                .push("Reframed: the crop follows the action".into());
-                        }
-                        Err(error) => self.toasts.push(error),
-                    }
-                }
                 Done::Grabbed { clip, at, output, result } => match result {
                     Ok(()) => {
                         self.pending.insert(output.clone(), Pending { at, track: None, dropped: false, over: Some(clip) });
                         self.worker.send(Job::Probe(output));
                     }
-                    Err(error) => self.toasts.push(error),
+                    Err(error) => self.errors.push(error),
                 },
-                Done::Proxy { media_id, result } => {
-                    self.proxy_jobs.retain(|id| id != &media_id);
-                    match result {
-                        Ok(proxy) => {
-                            self.preview.proxies.insert(media_id, proxy);
-                            self.toasts.push("Proxy ready: playback reads it; paused frames and exports use the original".into());
-                        }
-                        Err(error) => self.toasts.push(error),
-                    }
-                }
-                Done::Scenes { media_id, result } => {
-                    self.scene_jobs.retain(|id| id != &media_id);
-                    match result {
-                        Ok(cuts) => {
-                            self.history.record(&self.project);
-                            let marked = self.project.mark_scenes(&media_id, &cuts);
-                            if marked > 0 {
-                                self.edited();
-                            }
-                            self.toasts.push(match marked {
-                                0 => "No scene changes found in the clips on the timeline".into(),
-                                1 => "1 scene change marked".into(),
-                                n => format!("{n} scene changes marked"),
-                            });
-                        }
-                        Err(error) => self.toasts.push(error),
-                    }
-                }
+                Done::Found(task, found) => self.found(task, found),
+                Done::Over(task) => self.over(task),
             }
         }
     }
@@ -635,7 +551,7 @@ impl StreamCuts {
         let had_output = self.audio.failed.is_none();
         if !self.audio.play(&self.project, t) && had_output {
             if let Some(error) = &self.audio.failed {
-                self.toasts.push(format!("Playing without sound: {error}"));
+                self.errors.push(format!("Playing without sound: {error}"));
             }
         }
     }
@@ -763,14 +679,14 @@ impl StreamCuts {
 
     /// The keyboard: every key in `keys::COMMANDS`, while StreamCuts has the focus and nothing is being typed in.
     fn shortcuts(&mut self, ui: &Ui, focused: bool) {
-        // Not while typing, in the Commands window, or with a menu open (Escape then just closes the menu).
-        if !focused || ui.ctx().egui_wants_keyboard_input() || self.palette.is_some() || self.speed_dialog.is_some() || egui::Popup::is_any_open(ui.ctx()) {
+        // Not while typing, in a window that has the keyboard, or with a menu open (Escape then just closes the menu).
+        if !focused || ui.ctx().egui_wants_keyboard_input() || self.palette.is_some() || self.speed_dialog.is_some() || self.export_window.open || egui::Popup::is_any_open(ui.ctx()) {
             return;
         }
         let ctx = ui.ctx().clone();
         // Several presses can come in one frame (a held key, quick typing): each one runs.
         while let Some(cmd) = ctx.input_mut(keys::pressed) {
-            self.run(cmd, &ctx);
+            self.run(cmd);
         }
     }
 
@@ -999,7 +915,7 @@ impl StreamCuts {
     }
 
     /// Runs a command: from its key, the Commands window, or a button.
-    fn run(&mut self, cmd: Cmd, ctx: &egui::Context) {
+    fn run(&mut self, cmd: Cmd) {
         let frame = 1.0 / self.project.fps as f64;
         match cmd {
             Cmd::PlayPause => self.toggle_play(),
@@ -1045,8 +961,8 @@ impl StreamCuts {
             }
             Cmd::SelectNone => {
                 // Escape closes a window first.
-                if self.show_projects || self.show_deliver {
-                    (self.show_projects, self.show_deliver) = (false, false);
+                if self.show_projects {
+                    self.show_projects = false;
                 } else {
                     self.timeline.selection.clear();
                     self.media_selected = None;
@@ -1130,10 +1046,10 @@ impl StreamCuts {
                 self.edited();
             }
             Cmd::MakeCaptions => {
-                if self.transcribing == 0 {
-                    self.make_captions();
-                } else {
+                if self.working_on(&TaskKind::Captions) {
                     self.toasts.push("Captions are still being made".into());
+                } else {
+                    self.make_captions();
                 }
             }
             Cmd::ClipMenu => {
@@ -1211,7 +1127,7 @@ impl StreamCuts {
                 self.blur_part(from, to, None);
             }
             Cmd::ExportPart => match crate::timeline::picked_span(&self.project, &self.timeline.selection) {
-                Some((from, to)) => self.export_part(ctx, from, to),
+                Some((from, to)) => self.export_part(from, to),
                 None => self.toasts.push("Pick clips (click them, or drag a box over them) to export that part".into()),
             },
             Cmd::ResetColor => self.change_clips(|clip, _| (clip.grade, clip.lut) = (Grade::default(), None)),
@@ -1278,15 +1194,10 @@ impl StreamCuts {
             },
             Cmd::FindMedia => self.focus_media_search = true,
             Cmd::Projects => self.show_projects = !self.show_projects,
-            Cmd::NewProject => self.open(Project::new("Untitled cut")),
-            Cmd::Export => {
-                if self.export.is_none() {
-                    self.start_export(ctx);
-                } else {
-                    self.toasts.push("An export is already running".into());
-                }
+            Cmd::NewProject => {
+                self.open(Project::new("Untitled cut"));
             }
-            Cmd::Queue => self.show_deliver = !self.show_deliver,
+            Cmd::Export => self.export_window.open = true,
             Cmd::Shape(i) => self.set_shape(i),
             Cmd::EvenLoudness => {
                 self.history.record(&self.project);
@@ -1416,8 +1327,7 @@ impl StreamCuts {
         if let Some(cmd) = chosen {
             self.palette = None;
             if cmd != Cmd::Commands {
-                let ctx = ui.ctx().clone();
-                self.run(cmd, &ctx);
+                self.run(cmd);
             }
         } else if close {
             self.palette = None;
@@ -1673,29 +1583,30 @@ impl StreamCuts {
         let path = media.as_ref().map(|m| m.path.clone());
         let video = media.as_ref().is_some_and(|m| m.kind == MediaKind::Video);
         let sound = media.as_ref().is_some_and(|m| m.has_audio) && !self.project.sounds_elsewhere(&clip);
+        let (name, length) = media.as_ref().map(|m| (m.name.clone(), m.duration)).unwrap_or_default();
         match op {
             ClipOp::Proxy(true) => {
                 if !video {
                     return self.toasts.push("Proxies are for video clips".into());
                 }
-                if self.proxy_jobs.contains(&clip.media_id) {
+                let kind = TaskKind::Proxy(clip.media_id.clone());
+                if self.working_on(&kind) {
                     return;
                 }
                 match path.as_deref().and_then(|p| self.proxy_entry(p)) {
                     Some(output) => {
-                        self.proxy_jobs.push(clip.media_id.clone());
-                        self.worker.send(Job::Proxy { media_id: clip.media_id.clone(), path: path.unwrap(), output });
-                        self.toasts.push("Making an editing proxy; long videos take a while".into());
+                        self.start_work(kind, format!("Making a proxy of {name}"), Work::Proxy { media_id: clip.media_id.clone(), path: path.unwrap(), length, output });
+                        self.toasts.push("Making an editing proxy. You can keep working.".into());
                     }
-                    None => self.toasts.push("Couldn't read the video to make a proxy".into()),
+                    None => self.errors.push(format!("A proxy can't be made, as {name} couldn't be read.")),
                 }
             }
             ClipOp::Proxy(false) => match self.preview.proxies.remove(&clip.media_id) {
                 Some(file) => {
                     // Stop playing from it before deleting it.
                     self.reset_preview();
-                    if std::fs::remove_file(&file).is_err() {
-                        self.toasts.push(format!("Couldn't delete the proxy; it's at {}", file.display()));
+                    if let Err(error) = std::fs::remove_file(&file) {
+                        self.errors.push(format!("The proxy couldn't be deleted ({error}). It's at {}", file.display()));
                     }
                 }
                 None => self.toasts.push("This video has no editing proxy".into()),
@@ -1704,30 +1615,31 @@ impl StreamCuts {
                 let Some(path) = path.filter(|_| sound) else {
                     return self.toasts.push("This clip has no sound of its own".into());
                 };
-                self.worker.send(Job::Loudness { clip: clip.id.clone(), path, from: clip.source_in, length: clip.source_length(), normalize });
+                let kind = TaskKind::Loudness(clip.id.clone());
+                if self.working_on(&kind) {
+                    return;
+                }
+                let work = Work::Loudness { clip: clip.id.clone(), path, from: clip.source_in, length: clip.source_length(), normalize };
+                self.start_work(kind, format!("Measuring the loudness of {name}"), work);
                 self.toasts.push("Measuring loudness…".into());
             }
             ClipOp::Scenes => {
                 let Some(path) = path.filter(|_| video) else {
                     return self.toasts.push("Scene detection is for video clips".into());
                 };
-                if self.scene_jobs.contains(&clip.media_id) {
-                    return;
-                }
-                self.scene_jobs.push(clip.media_id.clone());
-                self.worker.send(Job::Scenes { media_id: clip.media_id.clone(), path });
-                self.toasts.push("Finding scene changes; long videos take a while".into());
+                self.find_scenes(clip.media_id.clone(), path);
             }
             ClipOp::Reframe => {
                 let Some(path) = path.filter(|_| video) else {
                     return self.toasts.push("Auto-reframe is for video clips".into());
                 };
-                if self.focus_jobs.contains(&clip.id) {
+                let kind = TaskKind::Reframe(clip.id.clone());
+                if self.working_on(&kind) {
                     return;
                 }
-                self.focus_jobs.push(clip.id.clone());
-                self.worker.send(Job::Focus { clip: clip.id.clone(), path, from: clip.source_in, length: clip.source_length() });
-                self.toasts.push("Following the action; long clips take a while".into());
+                let work = Work::Focus { clip: clip.id.clone(), path, from: clip.source_in, length: clip.source_length() };
+                self.start_work(kind, format!("Reframing {name}"), work);
+                self.toasts.push("Following the action. You can keep working.".into());
             }
             ClipOp::Link(detach) => {
                 let was = self.project.clone();
@@ -1766,6 +1678,17 @@ impl StreamCuts {
                 }
             }
         }
+    }
+
+    /// Marks where a video cuts to another scene, wherever it is on the timeline.
+    fn find_scenes(&mut self, media_id: String, path: PathBuf) {
+        let kind = TaskKind::Scenes(media_id.clone());
+        if self.working_on(&kind) {
+            return;
+        }
+        let (name, length) = self.project.media(&media_id).map(|m| (m.name.clone(), m.duration)).unwrap_or_default();
+        self.start_work(kind, format!("Finding scene changes in {name}"), Work::Scenes { media_id, path, length });
+        self.toasts.push("Finding scene changes. You can keep working.".into());
     }
 
     fn toolbar(&mut self, ui: &mut Ui) {
@@ -1831,24 +1754,11 @@ impl StreamCuts {
                 self.set_shape(i);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if primary_button(ui, "Export", Mood::Ember).on_hover_text("Ctrl+E").clicked() && self.export.is_none() {
-                    self.start_export(ui.ctx());
-                }
-                let waiting = self
-                    .queue
-                    .iter()
-                    .filter(|q| matches!(q.status, Status::Waiting | Status::Rendering(_)))
-                    .count();
-                let label = if waiting > 0 {
-                    format!("Queue ({waiting})")
-                } else {
-                    "Queue".into()
-                };
-                if quiet_button(ui, &label, None)
-                    .on_hover_text("Render with presets, one after another, while you keep editing (Ctrl+Shift+E)")
+                if primary_button(ui, "Export", Mood::Ember)
+                    .on_hover_text("As it is, or for TikTok, Reels, Shorts or YouTube, while you keep editing (Ctrl+E)")
                     .clicked()
                 {
-                    self.show_deliver = !self.show_deliver;
+                    self.export_window.open = true;
                 }
                 let projects = if narrow {
                     icon_button(ui, Icon::Project, "Projects (Ctrl+O)", self.show_projects)
@@ -1857,35 +1767,6 @@ impl StreamCuts {
                 };
                 if projects.clicked() {
                     self.show_projects = !self.show_projects;
-                }
-                let even = self.project.even_loudness;
-                let hint =
-                    "Even out the loudness when exporting, to the -14 LUFS social apps play at";
-                let toggle = if narrow {
-                    icon_button(ui, Icon::Audio, hint, even)
-                } else {
-                    pill(ui, "Even loudness", None, even).on_hover_text(hint)
-                };
-                if toggle.clicked() {
-                    self.history.record(&self.project);
-                    self.project.even_loudness = !even;
-                    self.edited();
-                }
-                let mut format = self.project.export_format;
-                egui::ComboBox::from_id_salt("streamcuts-export-format")
-                    .selected_text(format.label())
-                    .width(120.0)
-                    .show_ui(ui, |ui| {
-                        for choice in ExportFormat::ALL {
-                            ui.selectable_value(&mut format, choice, choice.label());
-                        }
-                    })
-                    .response
-                    .on_hover_text("What Export makes");
-                if format != self.project.export_format {
-                    self.history.record(&self.project);
-                    self.project.export_format = format;
-                    self.edited();
                 }
             });
         });
@@ -1951,18 +1832,12 @@ impl StreamCuts {
             title.end = 3.0_f64.min(short.end_seconds - short.start_seconds);
             title.y = 0.22;
         }
-        self.open(project);
+        if !self.open(project) {
+            return;
+        }
         self.edited();
-        if media.has_audio {
-            self.worker.send(Job::Transcribe {
-                clip: clip_id,
-                path: media.path,
-                from: short.start_seconds,
-                length: short.end_seconds - short.start_seconds,
-                speed: 1.0,
-                at: 0.0,
-            });
-            self.transcribing += 1;
+        if let Some(clip) = self.project.clip(&clip_id).filter(|_| media.has_audio) {
+            self.caption(vec![Speech::of(clip, &media.path)]);
         }
     }
 
@@ -2018,7 +1893,7 @@ impl StreamCuts {
         }
         // Saved, so the edited picture finds this project again even if another one is open by then.
         if let Err(error) = self.save() {
-            return self.toasts.push(format!("Couldn't save the project first: {error}"));
+            return self.errors.push(format!("{} couldn't be saved, which comes first: {error}", self.project.name));
         }
         let reply = serde_json::json!({ "project": self.project.id, "media": media.id }).to_string();
         let request = serde_json::json!({ "path": media.path.to_string_lossy(), "app": "streamcuts", "reply": reply });
@@ -2040,7 +1915,9 @@ impl StreamCuts {
         }
         if self.project.id != project {
             let file = storage::find(&self.place.projects_dir, project).ok_or("The project the picture came from is gone")?;
-            self.open(storage::load(&file)?);
+            if !self.open(storage::load(&file)?) {
+                return Err("The edited picture can't go in its project until the one that's open can be saved".into());
+            }
         }
         let name = self.project.media(media).map(|m| m.name.clone()).ok_or("The picture is no longer in this project's Media")?;
         self.replace_media_file(media, path);
@@ -2048,30 +1925,20 @@ impl StreamCuts {
         Ok(format!("Replaced {name} with Folio's edit"))
     }
 
-    fn start_export(&mut self, ctx: &egui::Context) {
-        let (project, name) = (self.project.clone(), self.project.name.clone());
-        self.export_project(ctx, &project, &name);
-    }
-
     /// Right-click > Export this part: the timeline from `from` to `to` (every track, titles and captions), as its own
     /// video in the exports folder, named after the project and the times, with the project's export settings.
-    fn export_part(&mut self, ctx: &egui::Context, from: f64, to: f64) {
+    fn export_part(&mut self, from: f64, to: f64) {
         if to - from < 0.05 {
             return self.toasts.push("That part is too short to export".into());
-        }
-        if self.export.is_some() {
-            return self.toasts.push("An export is already running".into());
         }
         let clock = |t: f64| {
             let ms = (t * 1000.0).round() as u64;
             format!("{}m{:02}s{:03}", ms / 60_000, ms / 1000 % 60, ms % 1000)
         };
-        let part = self.project.excerpt(from, to);
         let name = format!("{} {}-{}", self.project.name, clock(from), clock(to));
-        self.export_project(ctx, &part, &name);
-        if self.export.is_some() {
-            self.toasts.push(format!("Exporting {} to {}", timecode(from, self.project.fps), timecode(to, self.project.fps)));
-        }
+        self.export(vec![Queued::as_is(self.project.excerpt(from, to), name)]);
+        let fps = self.project.fps;
+        self.toasts.push(format!("Exporting {} to {}. You can keep working.", timecode(from, fps), timecode(to, fps)));
     }
 
     /// Right-click > Blur: the whole picture blurred from `from` to `to`, on the Blurs row, picked.
@@ -2081,29 +1948,6 @@ impl StreamCuts {
         self.timeline.selection = vec![id];
         self.edited();
         self.toasts.push("Blurred: drag the box on the picture to blur just part of it, its ends on the Blurs row to change when".into());
-    }
-
-    fn export_project(&mut self, ctx: &egui::Context, project: &Project, name: &str) {
-        if let Some(media) = project.missing_media().first() {
-            self.toasts.push(format!(
-                "Can't export: {} is missing. Click it in Media to find it.",
-                media.name
-            ));
-            return;
-        }
-        let _ = std::fs::create_dir_all(&self.place.exports_dir);
-        let name = canopy_ui::canopy_core::files::unique_name(
-            &self.place.exports_dir,
-            &format!("{name}.{}", project.export_format.extension()),
-        );
-        let output = self.place.exports_dir.join(name);
-        match export::start(project, &output, ctx.clone()) {
-            Ok(run) => {
-                self.export = Some(run);
-                self.exported.push(output);
-            }
-            Err(error) => self.toasts.push(error),
-        }
     }
 
     fn media_bin(&mut self, ui: &mut Ui) {
@@ -2230,7 +2074,7 @@ impl StreamCuts {
                     for tag in &media.attributes.tags {
                         detail.push_str(&format!(" · #{tag}"));
                     }
-                    if self.proxy_jobs.contains(&media.id) {
+                    if background::working(&self.tasks, &TaskKind::Proxy(media.id.clone())) {
                         detail.push_str(" · making proxy…");
                     } else if self.preview.proxies.contains_key(&media.id) {
                         detail.push_str(" · proxy");
@@ -2290,7 +2134,7 @@ impl StreamCuts {
                     }
                     ui.separator();
                     if media.kind == MediaKind::Video && !missing {
-                        let busy = self.scene_jobs.contains(&media.id);
+                        let busy = background::working(&self.tasks, &TaskKind::Scenes(media.id.clone()));
                         if ui.add_enabled(used && !busy, egui::Button::new(if busy { "Finding scenes…" } else { "Detect scenes" }))
                             .on_disabled_hover_text("Put it on the timeline first: scene changes become markers there")
                             .on_hover_text("Mark where the picture cuts to another scene")
@@ -2348,10 +2192,7 @@ impl StreamCuts {
             self.find_media(&id);
         }
         if let Some((media_id, path)) = scenes {
-            self.scene_jobs.push(media_id.clone());
-            self.worker.send(Job::Scenes { media_id, path });
-            self.toasts
-                .push("Finding scene changes; long videos take a while".into());
+            self.find_scenes(media_id, path);
         }
         if let Some(id) = select {
             self.media_selected = Some(id);
@@ -3213,17 +3054,16 @@ impl StreamCuts {
                 self.project.add_track(crate::project::TrackKind::Video);
                 self.edited();
             }
-            let label = if self.transcribing > 0 {
+            let captioning = self.working_on(&TaskKind::Captions);
+            let label = if captioning {
                 "Making captions…"
             } else {
                 "Make captions from speech, the selected clips or every clip with sound (Alt+C)"
             };
-            if icon_button(ui, Icon::Captions, label, self.transcribing > 0).clicked()
-                && self.transcribing == 0
-            {
+            if icon_button(ui, Icon::Captions, label, captioning).clicked() && !captioning {
                 self.make_captions();
             }
-            if self.transcribing > 0 {
+            if captioning {
                 ui.label(
                     egui::RichText::new("Making captions…")
                         .font(font::ui(12.0))
@@ -3273,20 +3113,9 @@ impl StreamCuts {
                 .push("Add a clip with sound to make captions".into());
             return;
         }
-        for (clip, media) in clips {
-            self.worker.send(Job::Transcribe {
-                clip: clip.id.clone(),
-                path: media.path.clone(),
-                from: clip.source_in,
-                length: clip.source_length(),
-                speed: clip.speed,
-                at: clip.start,
-            });
-            self.transcribing += 1;
-        }
-        self.toasts.push(
-            "Making captions; the first time takes a minute while the speech model loads".into(),
-        );
+        let clips = clips.into_iter().map(|(clip, media)| Speech::of(clip, &media.path)).collect();
+        self.caption(clips);
+        self.toasts.push("Making captions. You can keep working: they go where their clips are by then.".into());
     }
 
     /// One selected clip gets a menu for its fades, speed and, for pictures, how it sits in the frame and its color.
@@ -3390,7 +3219,8 @@ impl StreamCuts {
             }
             if kind == MediaKind::Video {
                 // As in the web StreamCuts' media menu: a small H.264 copy for smooth playback of heavy footage.
-                let (making, has) = (self.proxy_jobs.contains(&clip.media_id), self.preview.proxies.contains_key(&clip.media_id));
+                let making = self.working_on(&TaskKind::Proxy(clip.media_id.clone()));
+                let has = self.preview.proxies.contains_key(&clip.media_id);
                 let label = if making { "Making proxy…" } else if has { "Rebuild editing proxy" } else { "Use editing proxy (smooth playback)" };
                 if ui.add_enabled(!making, egui::Button::new(label))
                     .on_hover_text("Play this video from a 540p copy (made once, kept in the app's data folder); paused frames and exports use the original")
@@ -3404,7 +3234,7 @@ impl StreamCuts {
                     ui.close();
                 }
                 // As in the web StreamCuts (right-click a clip, Detect scenes): cuts in its video become timeline markers.
-                let busy = self.scene_jobs.contains(&clip.media_id);
+                let busy = self.working_on(&TaskKind::Scenes(clip.media_id.clone()));
                 if ui.add_enabled(!busy, egui::Button::new(if busy { "Finding scenes…" } else { "Detect scenes" }))
                     .on_hover_text("Mark where the picture cuts to another scene")
                     .clicked()
@@ -3484,7 +3314,7 @@ impl StreamCuts {
                 }
                 // The web StreamCuts' auto-reframe: fill the frame and keep the crop on where things move.
                 if kind == MediaKind::Video {
-                    let busy = self.focus_jobs.contains(&clip.id);
+                    let busy = self.working_on(&TaskKind::Reframe(clip.id.clone()));
                     let label = if busy { "Following the action…" } else if changed.follow.is_empty() { "Auto-reframe" } else { "Auto-reframe again" };
                     ui.horizontal(|ui| {
                         if ui.add_enabled(!busy, egui::Button::new(label))
@@ -3619,8 +3449,7 @@ impl StreamCuts {
             self.clip_op(&clip.id, op);
         }
         if more_speed {
-            let ctx = ui.ctx().clone();
-            self.run(Cmd::ChangeSpeed, &ctx);
+            self.run(Cmd::ChangeSpeed);
         }
     }
 
@@ -3881,246 +3710,22 @@ impl StreamCuts {
             self.show_projects = false;
         }
         if let Some(id) = open {
-            if let Ok(project) = storage::load(&self.place.projects_dir.join(&id)) {
-                self.open(project);
+            match storage::load(&self.place.projects_dir.join(&id)) {
+                Ok(project) => {
+                    self.open(project);
+                }
+                Err(error) => self.errors.push(format!("{id} couldn't be opened: {error}")),
             }
             self.show_projects = false;
         }
     }
 
-    /// Starts the next waiting render when nothing is rendering.
-    fn render_next(&mut self, ctx: &egui::Context) {
-        if self.export.is_some() {
-            return;
-        }
-        let Some(job) = self.queue.iter_mut().find(|q| q.status == Status::Waiting) else {
-            return;
-        };
-        if let Some(media) = job.project.missing_media().first() {
-            job.status = Status::Failed(format!("{} is missing", media.name));
-            return;
-        }
-        let _ = std::fs::create_dir_all(&self.place.exports_dir);
-        let name = canopy_ui::canopy_core::files::unique_name(
-            &self.place.exports_dir,
-            &format!("{}.{}", job.name, job.project.export_format.extension()),
-        );
-        let output = self.place.exports_dir.join(name);
-        match export::start(&job.project, &output, ctx.clone()) {
-            Ok(run) => {
-                self.export = Some(run);
-                self.rendering = Some(job.id.clone());
-                job.status = Status::Rendering(output);
-            }
-            Err(error) => job.status = Status::Failed(error),
-        }
-    }
-
-    /// The Deliver window: presets to queue, your own saved, and the render queue.
-    fn deliver_window(&mut self, ui: &mut Ui) {
-        if !self.show_deliver {
-            return;
-        }
-        let mut open = true;
-        let (mut queue, mut forget, mut remove, mut stop, mut save) =
-            (None, None, None, false, false);
-        let progress = self
-            .export
-            .as_ref()
-            .filter(|_| self.rendering.is_some())
-            .map_or(0.0, |run| {
-                run.progress.load(Ordering::Relaxed) as f32 / 1000.0
-            });
-        egui::Window::new("Deliver")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(380.0)
-            .constrain_to(ui.max_rect())
-            .show(ui.ctx(), |ui| {
-                ui.label(
-                    egui::RichText::new("Presets")
-                        .font(font::ui(12.0))
-                        .color(color::INK_MUTED),
-                );
-                let built_in = Preset::built_in();
-                egui::Grid::new("presets")
-                    .num_columns(3)
-                    .spacing(vec2(8.0, 6.0))
-                    .show(ui, |ui| {
-                        for (mine, preset) in built_in
-                            .iter()
-                            .map(|p| (false, p))
-                            .chain(self.presets.iter().map(|p| (true, p)))
-                        {
-                            if ui.small_button("Queue").clicked() {
-                                queue = Some(preset.clone());
-                            }
-                            ui.label(&preset.name).on_hover_text(preset.describe());
-                            ui.horizontal(|ui| {
-                                ui.label(canopy_ui::muted(preset.describe()));
-                                if mine
-                                    && ui
-                                        .small_button("×")
-                                        .on_hover_text("Delete this preset")
-                                        .clicked()
-                                {
-                                    forget = Some(preset.name.clone());
-                                }
-                            });
-                            ui.end_row();
-                        }
-                    });
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.preset_name)
-                            .hint_text("Name these settings")
-                            .desired_width(180.0),
-                    );
-                    save = ui
-                        .add_enabled(
-                            !self.preset_name.trim().is_empty(),
-                            egui::Button::new("Save as preset"),
-                        )
-                        .on_hover_text(Preset::of(&self.project, "").describe())
-                        .clicked();
-                });
-                ui.separator();
-                ui.label(
-                    egui::RichText::new("Render queue")
-                        .font(font::ui(12.0))
-                        .color(color::INK_MUTED),
-                );
-                if self.queue.is_empty() {
-                    ui.label(canopy_ui::muted(
-                        "Queue a preset: renders run one after another, into this space's files.",
-                    ));
-                }
-                for job in &self.queue {
-                    ui.horizontal(|ui| {
-                        ui.label(&job.name);
-                        match &job.status {
-                            Status::Waiting => {
-                                ui.label(canopy_ui::muted("waiting"));
-                            }
-                            Status::Rendering(_) => {
-                                ui.add(
-                                    egui::ProgressBar::new(progress)
-                                        .desired_width(110.0)
-                                        .show_percentage(),
-                                );
-                                stop |= ui.small_button("Stop").clicked();
-                            }
-                            Status::Done(path) => {
-                                ui.label(canopy_ui::muted("done"))
-                                    .on_hover_text(path.display().to_string());
-                            }
-                            Status::Failed(error) => {
-                                ui.label(egui::RichText::new("failed").color(color::SUN))
-                                    .on_hover_text(error);
-                            }
-                        }
-                        if !matches!(job.status, Status::Rendering(_))
-                            && ui
-                                .small_button("×")
-                                .on_hover_text("Take it off the queue")
-                                .clicked()
-                        {
-                            remove = Some(job.id.clone());
-                        }
-                    });
-                }
-            });
-        self.show_deliver = open;
-        if let Some(preset) = queue {
-            self.queue.push(Queued::new(&self.project, &preset));
-        }
-        if save {
-            let preset = Preset::of(&self.project, &self.preset_name);
-            self.presets.retain(|p| p.name != preset.name);
-            self.presets.push(preset);
-            self.preset_name.clear();
-            if let Err(error) = Preset::save(&self.place.data_dir, &self.presets) {
-                self.toasts.push(error);
-            }
-        }
-        if let Some(name) = forget {
-            self.presets.retain(|p| p.name != name);
-            if let Err(error) = Preset::save(&self.place.data_dir, &self.presets) {
-                self.toasts.push(error);
-            }
-        }
-        if let Some(id) = remove {
-            self.queue.retain(|q| q.id != id);
-        }
-        if let (true, Some(run)) = (stop, &self.export) {
-            run.cancel.store(true, Ordering::Relaxed);
-        }
-    }
-
-    fn export_window(&mut self, ui: &mut Ui, host: &mut dyn Host) {
-        let Some(run) = &self.export else { return };
-        // A queued render reports in the Deliver window, and the editor stays usable meanwhile.
-        if let Some(id) = self.rendering.clone() {
-            if let Ok(result) = run.result.try_recv() {
-                self.export = None;
-                self.rendering = None;
-                if let Some(job) = self.queue.iter_mut().find(|q| q.id == id) {
-                    let output = match &job.status {
-                        Status::Rendering(path) => Some(path.clone()),
-                        _ => None,
-                    };
-                    job.status = match (result, output) {
-                        (Ok(()), Some(path)) => {
-                            host.exported(path.clone());
-                            Status::Done(path)
-                        }
-                        (Err(error), _) => Status::Failed(error),
-                        (Ok(()), None) => Status::Failed("Lost track of the file".into()),
-                    };
-                }
-            }
-            return;
-        }
-        if let Ok(result) = run.result.try_recv() {
-            let path = self.exported.pop();
-            self.export = None;
-            match (result, path) {
-                (Ok(()), Some(path)) => host.exported(path),
-                (Err(error), _) => host.toast(error),
-                _ => {}
-            }
-            return;
-        }
-        let progress = run.progress.load(Ordering::Relaxed) as f32 / 1000.0;
-        let mut cancel = false;
-        egui::Modal::new(ui.scope_id().with("export")).show(ui.ctx(), |ui| {
-            ui.set_width(340.0);
-            ui.label(egui::RichText::new("Exporting").font(font::display(20.0)));
-            ui.label(canopy_ui::muted(format!(
-                "{} · {}×{} · {} fps",
-                self.project.name, self.project.width, self.project.height, self.project.fps
-            )));
-            ui.add_space(8.0);
-            ui.add(egui::ProgressBar::new(progress).show_percentage());
-            ui.add_space(8.0);
-            cancel = quiet_button(ui, "Stop", None).clicked();
-        });
-        if cancel {
-            run.cancel.store(true, Ordering::Relaxed);
-        }
-    }
 }
 
 impl CanopyApp for StreamCuts {
     fn ui(&mut self, ui: &mut Ui, host: &mut dyn Host) {
         let ctx = ui.ctx().clone();
         self.pane = ui.max_rect();
-        self.drain_worker(&ctx);
-        self.codex_poll();
-        for toast in self.toasts.drain(..) {
-            host.toast(toast);
-        }
         self.shortcuts(ui, host.focused());
         if self.clock.playing {
             if self.audio.update(&self.project, self.playhead) {
@@ -4168,16 +3773,6 @@ impl CanopyApp for StreamCuts {
                 self.clock.playing,
                 &self.worker,
             );
-        }
-        if self
-            .edited_at
-            .is_some_and(|at| at.elapsed() > Duration::from_millis(800))
-        {
-            if let Err(error) = self.save() {
-                host.toast(format!("Couldn't save: {error}"));
-            }
-        } else if self.edited_at.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(850));
         }
 
         let rect = ui.max_rect();
@@ -4272,10 +3867,10 @@ impl CanopyApp for StreamCuts {
                     let span = crate::timeline::picked_span(&self.project, &self.timeline.selection)
                         .or_else(|| self.project.clip(&choice.clip).map(|c| (c.start, c.end())));
                     if let Some((from, to)) = span {
-                        self.export_part(ui.ctx(), from, to);
+                        self.export_part(from, to);
                     }
                 }
-                cmd => self.run(cmd, ui.ctx()),
+                cmd => self.run(cmd),
             }
         }
         if let Some(clip) = self.to_folio.take() {
@@ -4304,11 +3899,22 @@ impl CanopyApp for StreamCuts {
             ui.scope_builder(UiBuilder::new().max_rect(column.shrink(10.0)), |ui| self.codex_panel(ui));
         }
         self.boss_window(ui);
-        self.render_next(&ctx);
-        self.deliver_window(ui);
-        self.export_window(ui, host);
+        self.export_window(ui);
         self.commands_window(ui);
         self.speed_window(ui);
+        self.tell(host);
+    }
+
+    fn tick(&mut self, ctx: &egui::Context, host: &mut dyn Host) {
+        self.background(ctx, host);
+    }
+
+    fn jobs(&self) -> Vec<canopy_ui::Job> {
+        self.all_work()
+    }
+
+    fn stop_job(&mut self, id: &str) {
+        self.stop_work(id);
     }
 
     fn receive(&mut self, files: Vec<SharedFile>, host: &mut dyn Host) -> Receipt {
@@ -4324,7 +3930,7 @@ impl CanopyApp for StreamCuts {
                         self.open(project);
                         receipt.accepted += 1;
                     }
-                    Err(_) => receipt.skipped.push(file.name),
+                    Err(error) => self.errors.push(format!("{} couldn't be opened: {error}", file.name)),
                 }
             } else if accepts(&file) {
                 media.push(file.path);
@@ -4344,28 +3950,32 @@ impl CanopyApp for StreamCuts {
                 Ok(path) if Self::is_forma_template(&path) && path.starts_with(&self.place.exports_dir) => {
                     self.receive_forma(path, host);
                 }
-                _ => host.toast("The Forma template is outside this space or has an invalid path.".into()),
+                _ => host.error("The Forma template is outside this space or has an invalid path.".into()),
             }
             return;
         }
         if let Some(json) = id.strip_prefix(EDITED_PICTURE) {
             match self.take_edited_picture(json) {
-                Ok(text) | Err(text) => host.toast(text),
+                Ok(text) => host.toast(text),
+                Err(error) => host.error(error),
             }
             return;
         }
         match storage::load(&self.place.projects_dir.join(id)) {
-            Ok(project) => self.open(project),
-            Err(error) => host.toast(error),
+            Ok(project) => {
+                self.open(project);
+            }
+            Err(error) => host.error(format!("{id} couldn't be opened: {error}")),
         }
     }
 
     fn save(&mut self) -> Result<(), String> {
-        self.edited_at = None;
-        if self.project.duration() == 0.0 && self.project.media.is_empty() {
-            return Ok(()); // An untouched new project isn't worth a file.
+        // An untouched new project isn't worth a file.
+        if self.project.duration() > 0.0 || !self.project.media.is_empty() {
+            storage::save(&self.place.projects_dir, &mut self.project)?;
         }
-        storage::save(&self.place.projects_dir, &mut self.project).map(|_| ())
+        self.edited_at = None;
+        Ok(())
     }
 
     fn title(&self) -> String {
@@ -4558,6 +4168,7 @@ mod keyboard_tests {
             events,
             ..Default::default()
         };
+        app.tick(ctx, host);
         ctx.run_ui(input, |ui| app.ui(ui, host)).textures_delta.clear();
     }
 

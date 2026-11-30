@@ -4,7 +4,10 @@ processor. StreamCuts carries this script inside itself and writes it out to run
 Usage: python speech.py manifest.json
 The manifest is a list of {"wav": path, "out": path}; each out gets {"words": [[start, end, text], ...], "noises":
 [[start, end], ...]}, seconds from the start of its wav. Noises are stretches with sound but no words heard in them (a laugh,
-a shout, or words the model missed), so whoever edits from the words doesn't take them for silence. A line of JSON is printed as each one finishes, so StreamCuts can show progress.
+a shout, or words the model missed), so whoever edits from the words doesn't take them for silence.
+
+Lines of JSON say how it's going: {"ready": "cuda" or "cpu"} once the model is loaded, {"piece": n, "heard": seconds} as
+it gets through the nth wav (from 0), and {"done": n} when that one's out is written.
 """
 import json
 import os
@@ -32,7 +35,11 @@ def load(device):
     return WhisperModel(CPU_MODEL, device="cpu", compute_type="int8")
 
 
-def words_of(model, wav):
+def say(**what):
+    print(json.dumps(what), flush=True)
+
+
+def words_of(model, wav, piece):
     segments, _ = model.transcribe(
         wav,
         beam_size=5,
@@ -41,12 +48,12 @@ def words_of(model, wav):
         condition_on_previous_text=False,
         word_timestamps=True,
     )
-    return [
-        [round(w.start, 3), round(w.end, 3), w.word.strip()]
-        for s in segments
-        for w in (s.words or [])
-        if w.word.strip()
-    ]
+    words = []
+    # They come as they're heard, so this is where the time goes.
+    for segment in segments:
+        words += [[round(w.start, 3), round(w.end, 3), w.word.strip()] for w in (segment.words or []) if w.word.strip()]
+        say(piece=piece, heard=round(segment.end, 1))
+    return words
 
 
 def noises(wav, words):
@@ -88,19 +95,21 @@ def main():
     except Exception:
         device = "cpu"
         model = load(device)
-    for job in jobs:
+    say(ready=device)
+    for piece, job in enumerate(jobs):
         try:
-            words = words_of(model, job["wav"])
+            words = words_of(model, job["wav"], piece)
         except Exception:
             # The CUDA libraries load lazily: a card that can't run it fails here, not when loading.
             if device != "cuda":
                 raise
             device = "cpu"
             model = load(device)
-            words = words_of(model, job["wav"])
+            say(ready=device)
+            words = words_of(model, job["wav"], piece)
         with open(job["out"], "w", encoding="utf-8") as f:
             json.dump({"words": words, "noises": noises(job["wav"], words)}, f, ensure_ascii=False)
-        print(json.dumps({"done": job["out"], "device": device}), flush=True)
+        say(done=piece)
 
 
 if __name__ == "__main__":

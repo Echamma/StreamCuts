@@ -2,6 +2,7 @@
 
 use crate::project::{BLUR_THROUGH, Framing, Media, MediaKind, Picture, Transition, new_id};
 use crate::svg;
+use crate::watch::{Ran, Watch};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
@@ -71,6 +72,27 @@ pub fn command(program: &Path) -> Command {
     }
     command.stdin(Stdio::null());
     command
+}
+
+/// FFmpeg, saying how far it has got as it goes (see [`followed`]).
+fn reporting() -> Command {
+    let mut command = command(&ffmpeg());
+    command.args(["-hide_banner", "-nostats", "-progress", "pipe:1"]);
+    command
+}
+
+/// Runs FFmpeg (from [`reporting`]) through `length` seconds of something, when that's known.
+fn followed(command: &mut Command, length: f64, watch: &Watch) -> Result<Ran, String> {
+    watch.run(command, "", |e| format!("FFmpeg couldn't start ({e})."), |line| {
+        if let Some(at) = progress_time(line).filter(|_| length > 0.0) {
+            watch.progress((at / length) as f32);
+        }
+    })
+}
+
+/// How many seconds FFmpeg has got through, if that's what this line of its `-progress` says.
+pub fn progress_time(line: &str) -> Option<f64> {
+    Some(line.strip_prefix("out_time_us=")?.trim().parse::<f64>().ok()? / 1e6)
 }
 
 fn is_image(path: &Path) -> bool {
@@ -226,24 +248,23 @@ pub fn probe(path: &Path) -> Result<Media, String> {
 }
 
 /// A stretch of a file's integrated loudness (EBU R128), in LUFS. Reads the whole stretch; call it off the UI thread.
-pub fn loudness(path: &Path, from: f64, length: f64) -> Result<f64, String> {
-    let output = command(&ffmpeg())
-        .args([
-            "-hide_banner",
-            "-nostats",
-            "-ss",
-            &format!("{:.3}", seek_to(from)),
-            "-t",
-            &format!("{length:.3}"),
-            "-i",
-        ])
-        .arg(path)
-        .args(["-vn", "-af", "ebur128", "-f", "null", "-"])
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("FFmpeg couldn't start ({e})."))?;
+pub fn loudness(path: &Path, from: f64, length: f64, watch: &Watch) -> Result<f64, String> {
+    let ran = followed(
+        reporting()
+            .args([
+                "-ss",
+                &seek_to(from),
+                "-t",
+                &format!("{length:.3}"),
+                "-i",
+            ])
+            .arg(path)
+            .args(["-vn", "-af", "ebur128", "-f", "null", "-"]),
+        length,
+        watch,
+    )?;
     // The summary at the end: "Integrated loudness:\n    I:         -23.0 LUFS".
-    let text = String::from_utf8_lossy(&output.stderr);
+    let text = ran.errors;
     let summary = text
         .rsplit("Integrated loudness:")
         .next()
@@ -265,83 +286,86 @@ pub fn loudness(path: &Path, from: f64, length: f64) -> Result<f64, String> {
 
 /// Makes an editing proxy of a video at `output`, for smooth playback (the web StreamCuts' H.264 proxy): its picture
 /// at most 540 lines tall, H.264 with a keyframe every 15 frames so playback starts quickly anywhere, and no sound
-/// (playback reads sound from the original). It appears at `output` only once it's whole. Reads the whole file; call
-/// it off the UI thread.
-pub fn proxy(path: &Path, output: &Path) -> Result<(), String> {
+/// (playback reads sound from the original). It appears at `output` only once it's whole. Reads the whole file
+/// (`length` seconds); call it off the UI thread.
+pub fn proxy(path: &Path, length: f64, output: &Path, watch: &Watch) -> Result<(), String> {
     if let Some(dir) = output.parent() {
         std::fs::create_dir_all(dir)
             .map_err(|e| format!("Couldn't make the proxy folder ({e})."))?;
     }
     let partial = output.with_extension("partial.mp4");
-    let result = command(&ffmpeg())
-        .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
-        .arg(path)
-        .args([
-            "-map",
-            "0:v:0",
-            "-an",
-            "-sn",
-            "-vf",
-            "scale=-2:'min(540,ih)'",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-crf",
-            "26",
-        ])
-        .args(["-g", "15", "-pix_fmt", "yuv420p", "-movflags", "+faststart"])
-        .arg(&partial)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("FFmpeg couldn't start ({e})."))?;
-    if !result.status.success() {
+    let ran = followed(
+        reporting()
+            .args(["-loglevel", "error", "-y", "-i"])
+            .arg(path)
+            .args([
+                "-map",
+                "0:v:0",
+                "-an",
+                "-sn",
+                "-vf",
+                "scale=-2:'min(540,ih)'",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "26",
+            ])
+            .args(["-g", "15", "-pix_fmt", "yuv420p", "-movflags", "+faststart"])
+            .arg(&partial),
+        length,
+        watch,
+    );
+    let kept = ran.and_then(|ran| {
+        if ran.worked {
+            std::fs::rename(&partial, output).map_err(|e| format!("Couldn't keep the proxy ({e})."))
+        } else {
+            Err(format!("FFmpeg couldn't make a proxy: {}", ran.complaint().unwrap_or("no reason given")))
+        }
+    });
+    if kept.is_err() {
         let _ = std::fs::remove_file(&partial);
-        return Err(format!(
-            "FFmpeg couldn't make a proxy: {}",
-            String::from_utf8_lossy(&result.stderr)
-                .lines()
-                .last()
-                .unwrap_or("no reason given")
-        ));
     }
-    std::fs::rename(&partial, output).map_err(|e| format!("Couldn't keep the proxy ({e})."))
+    kept
 }
 
 /// Where the action is in a stretch of a video, as the web StreamCuts' auto-reframe finds it: four frames a second at
 /// a small size, and in each the cell of an 8x8 grid that changed most since the frame before (held where nothing
 /// much moves), eased over half a second. Returns points at source times, few enough for a crop expression. Reads the
 /// whole stretch (streaming it); call it off the UI thread.
-pub fn focus(path: &Path, from: f64, length: f64) -> Result<Vec<crate::project::Focus>, String> {
+pub fn focus(path: &Path, from: f64, length: f64, watch: &Watch) -> Result<Vec<crate::project::Focus>, String> {
     const RATE: f64 = 4.0;
     let (width, height) = (160usize, 90usize);
-    let mut child = command(&ffmpeg())
-        .args([
-            "-v",
-            "error",
-            "-ss",
-            &seek_to(from),
-            "-t",
-            &format!("{length:.3}"),
-            "-i",
-        ])
-        .arg(path)
-        .args([
-            "-an",
-            "-vf",
-            &format!("fps={RATE},scale={width}:{height}"),
-            "-pix_fmt",
-            "gray",
-            "-f",
-            "rawvideo",
-            "pipe:1",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
+    watch.check()?;
+    let mut program = watch
+        .start(
+            command(&ffmpeg())
+                .args([
+                    "-v",
+                    "error",
+                    "-ss",
+                    &seek_to(from),
+                    "-t",
+                    &format!("{length:.3}"),
+                    "-i",
+                ])
+                .arg(path)
+                .args([
+                    "-an",
+                    "-vf",
+                    &format!("fps={RATE},scale={width}:{height}"),
+                    "-pix_fmt",
+                    "gray",
+                    "-f",
+                    "rawvideo",
+                    "pipe:1",
+                ])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null()),
+        )
         .map_err(|e| format!("FFmpeg couldn't start ({e})."))?;
-    let mut stdout = child.stdout.take().ok_or("FFmpeg gave no picture.")?;
+    let mut stdout = program.child.stdout.take().ok_or("FFmpeg gave no picture.")?;
     let mut motion = Motion::new(width, height, RATE);
     let mut track = Vec::new();
     let mut frame = vec![0u8; width * height];
@@ -352,8 +376,10 @@ pub fn focus(path: &Path, from: f64, length: f64) -> Result<Vec<crate::project::
             x,
             y,
         });
+        watch.progress((track.len() as f64 / (length * RATE)) as f32);
     }
-    let _ = child.wait();
+    let _ = program.child.wait();
+    watch.check()?;
     if track.is_empty() {
         return Err("FFmpeg read no frames to follow.".into());
     }
@@ -421,26 +447,28 @@ impl Motion {
 
 /// Where the picture cuts to another scene, in source seconds: FFmpeg's scene score above `threshold` (0-1; the web
 /// StreamCuts uses 0.3). Reads the whole file at a small size; call it off the UI thread.
-pub fn scenes(path: &Path, threshold: f64) -> Result<Vec<f64>, String> {
-    let output = command(&ffmpeg())
-        .args(["-hide_banner", "-nostats", "-i"])
-        .arg(path)
-        .args([
-            "-an",
-            "-vf",
-            &format!("scale=160:-2,select='gt(scene,{threshold})',showinfo"),
-            "-f",
-            "null",
-            "-",
-        ])
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("FFmpeg couldn't start ({e})."))?;
-    if !output.status.success() {
+pub fn scenes(path: &Path, length: f64, threshold: f64, watch: &Watch) -> Result<Vec<f64>, String> {
+    let ran = followed(
+        reporting()
+            .arg("-i")
+            .arg(path)
+            .args([
+                "-an",
+                "-vf",
+                &format!("scale=160:-2,select='gt(scene,{threshold})',showinfo"),
+                "-f",
+                "null",
+                "-",
+            ]),
+        length,
+        watch,
+    )?;
+    if !ran.worked {
         return Err("FFmpeg couldn't read this file for scenes.".into());
     }
     // showinfo prints a line per selected frame: "... pts_time:12.345 ...".
-    Ok(String::from_utf8_lossy(&output.stderr)
+    Ok(ran
+        .errors
         .lines()
         .filter(|line| line.contains("Parsed_showinfo"))
         .filter_map(|line| {
@@ -1204,6 +1232,25 @@ mod tests {
 
     /// Needs FFmpeg on PATH: makes a 2-second clip with sound, then reads it back.
     #[test]
+    fn loudness_is_measured_where_the_clip_is_in_a_long_file() {
+        let dir = std::env::temp_dir().join(format!("streamcuts-loudness-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("long.flac");
+        // Over 17 minutes of a tone, which goes quiet for the last half minute.
+        let made = command(&ffmpeg())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=8000:duration=1060"])
+            .args(["-af", r"volume=if(lt(t\,1030)\,1\,0.05):eval=frame"])
+            .arg(&file)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let watch = Watch::default();
+        let (loud, quiet) = (loudness(&file, 104.0, 10.0, &watch).unwrap(), loudness(&file, 1045.0, 10.0, &watch).unwrap());
+        assert!((loud - quiet - 26.0).abs() < 1.0, "a twentieth of the volume is 26 LU quieter: {loud} and {quiet}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn probes_and_decodes_a_generated_clip() {
         let dir = std::env::temp_dir().join(format!("streamcuts-ffmpeg-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1251,11 +1298,15 @@ mod tests {
         assert!(media.has_audio && media.width == 320 && media.height == 180);
         let frame = still(&clip, 1.0, 160, 90, Picture::default()).unwrap();
         // A 440 Hz sine at FFmpeg's default amplitude measures around -21 LUFS; its loudness is a finite number.
-        let lufs = loudness(&clip, 0.0, 2.0).unwrap();
+        let watch = Watch::default();
+        let lufs = loudness(&clip, 0.0, 2.0, &watch).unwrap();
+        assert!(watch.step().progress.is_some_and(|done| done > 0.5), "{:?}", watch.step());
         assert!((-40.0..-5.0).contains(&lufs), "{lufs} LUFS");
         // Its proxy is the same picture, as long, without sound.
         let made = dir.join("clip.proxy.mp4");
-        proxy(&clip, &made).unwrap();
+        let watch = Watch::default();
+        proxy(&clip, 2.0, &made, &watch).unwrap();
+        assert!(watch.step().progress.is_some_and(|done| done > 0.5), "{:?}", watch.step());
         let proxied = probe(&made).unwrap();
         assert!(
             proxied.kind == MediaKind::Video
@@ -1300,13 +1351,24 @@ mod tests {
             still(&clip, 1.9, 90, 160, fill(1.0)).unwrap().rgba
         );
         // The test pattern moves, so following it finds points across the clip.
-        let found = focus(&clip, 0.0, 2.0).unwrap();
+        let watch = Watch::default();
+        let found = focus(&clip, 0.0, 2.0, &watch).unwrap();
+        assert!(watch.step().progress.is_some_and(|done| done > 0.5), "{:?}", watch.step());
         assert!(
             !found.is_empty() && found.iter().all(|f| (0.0..=2.0).contains(&f.t)),
             "{found:?}"
         );
         // The generated clip is one continuous test pattern: no cuts.
-        assert!(scenes(&clip, 0.3).unwrap().is_empty());
+        assert!(scenes(&clip, 2.0, 0.3, &Watch::default()).unwrap().is_empty());
+        // Stopped, none of them makes anything, and a proxy doesn't leave half of one.
+        let stopped = Watch::default();
+        stopped.stop();
+        let unmade = dir.join("stopped.proxy.mp4");
+        assert_eq!(proxy(&clip, 2.0, &unmade, &stopped).unwrap_err(), crate::watch::STOPPED);
+        assert_eq!(focus(&clip, 0.0, 2.0, &stopped).unwrap_err(), crate::watch::STOPPED);
+        assert_eq!(scenes(&clip, 2.0, 0.3, &stopped).unwrap_err(), crate::watch::STOPPED);
+        assert_eq!(loudness(&clip, 0.0, 2.0, &stopped).unwrap_err(), crate::watch::STOPPED);
+        assert!(!unmade.exists() && !unmade.with_extension("partial.mp4").exists());
         assert_eq!(frame.rgba.len(), 160 * 90 * 4);
         // A grade with no saturation leaves gray: red, green and blue alike in every pixel.
         let gray = Picture {

@@ -21,6 +21,7 @@ pub mod svg;
 pub mod template;
 pub mod timeline;
 pub mod transcribe;
+pub mod watch;
 pub mod waveform;
 pub mod worker;
 
@@ -31,6 +32,11 @@ fn documents(place: &Place) -> Vec<Document> {
 }
 
 fn create(place: Place, ctx: &egui::Context) -> Box<dyn CanopyApp> {
+    // Clears up after exports and transcriptions that were cut off, once, and more than a day later.
+    static CLEARED: std::sync::Once = std::sync::Once::new();
+    CLEARED.call_once(|| {
+        std::thread::spawn(|| export::clear_leftovers(&std::env::temp_dir(), std::time::Duration::from_secs(24 * 3600)));
+    });
     Box::new(app::StreamCuts::new(place, ctx))
 }
 
