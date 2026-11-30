@@ -30,6 +30,26 @@ fn shape(width: u32, height: u32) -> String {
     format!("{}:{}", width / a, height / a)
 }
 
+/// Says which of what's picked has another shape than the project ("TikTok and Reels are 9:16"), if any has.
+fn other_shapes(picked: &[(String, String)], project: &str) -> Option<String> {
+    let mut shapes: Vec<(&str, Vec<&str>)> = Vec::new();
+    for (name, shape) in picked.iter().filter(|(_, shape)| shape != project) {
+        match shapes.iter_mut().find(|(other, _)| other == shape) {
+            Some((_, names)) => names.push(name),
+            None => shapes.push((shape, vec![name])),
+        }
+    }
+    let said: Vec<String> = shapes
+        .iter()
+        .map(|(shape, names)| match names.as_slice() {
+            [one] => format!("{one} is {shape}"),
+            [most @ .., last] => format!("{} and {last} are {shape}", most.join(", ")),
+            [] => String::new(),
+        })
+        .collect();
+    (!said.is_empty()).then(|| format!("{}, but your project is {project}. Whatever your clips don't fill will be black.", said.join(", ")))
+}
+
 /// Something that can be picked, with what it makes at the right.
 fn choice(ui: &mut Ui, on: &mut bool, name: &str, makes: &str, hint: &str, more: impl FnOnce(&mut Ui)) {
     ui.horizontal(|ui| {
@@ -88,7 +108,7 @@ impl StreamCuts {
             .fixed_pos(pane.center())
             .constrain_to(pane.shrink(8.0))
             .show(&ctx, |ui| {
-                egui::Frame::popup(ui.style()).inner_margin(14).show(ui, |ui| {
+                egui::Frame::popup(ui.style()).fill(Mood::Ember.pane_solid().to_opaque()).inner_margin(14).show(ui, |ui| {
                     ui.set_width((pane.width() - 56.0).clamp(260.0, 440.0));
                     ui.label(egui::RichText::new("Export").font(font::display(20.0)));
                     ui.add(egui::Label::new(canopy_ui::muted(format!("Into {folder}, one after another. You can keep working meanwhile."))).wrap());
@@ -187,7 +207,7 @@ impl StreamCuts {
         ui.add_space(4.0);
 
         let project = shape(self.project.width, self.project.height);
-        let mut other_shape = Vec::new();
+        let mut shapes = Vec::new();
         let picked = &mut self.export_window.presets;
         let built_in = Preset::built_in();
         for (preset, own) in built_in.iter().map(|preset| (preset, false)).chain(self.presets.iter().map(|preset| (preset, true))) {
@@ -204,14 +224,14 @@ impl StreamCuts {
             } else if was && !on {
                 picked.retain(|p| p != &key);
             }
-            let theirs = shape(preset.width, preset.height);
-            if on && preset.format != ExportFormat::Audio && theirs != project {
-                other_shape.push(format!("{} is {theirs}", preset.name));
+            if on && preset.format != ExportFormat::Audio {
+                shapes.push((preset.name.clone(), shape(preset.width, preset.height)));
             }
         }
-        if !other_shape.is_empty() {
-            let text = format!("{}, and your project is {project}: whatever your clips don't fill will be black.", other_shape.join(", "));
+        ui.add_space(4.0);
+        if let Some(text) = other_shapes(&shapes, &project) {
             ui.add(egui::Label::new(egui::RichText::new(text).font(font::ui(12.0)).color(color::SUN)).wrap());
+            ui.add_space(6.0);
         }
         ui.horizontal(|ui| {
             let field = egui::TextEdit::singleline(&mut self.export_window.name).hint_text("Name this project's settings");
@@ -310,6 +330,12 @@ mod tests {
     fn shapes_are_said_as_people_do() {
         assert_eq!([shape(1920, 1080), shape(1080, 1920), shape(1080, 1350), shape(3840, 2160), shape(1080, 1080)], ["16:9", "9:16", "4:5", "16:9", "1:1"]);
         assert_eq!(shape(0, 0), "0:0", "never a crash");
+        let picked = [("TikTok", "9:16"), ("Reels", "9:16"), ("Square", "1:1"), ("YouTube", "16:9")].map(|(name, shape)| (name.to_owned(), shape.to_owned()));
+        assert_eq!(
+            other_shapes(&picked, "16:9").as_deref(),
+            Some("TikTok and Reels are 9:16, Square is 1:1, but your project is 16:9. Whatever your clips don't fill will be black.")
+        );
+        assert_eq!(other_shapes(&picked[3..], "16:9"), None);
     }
 
     #[test]
@@ -352,7 +378,7 @@ mod tests {
         frame(&mut app, &ctx, size, click(tiktok));
         let shapes = frame(&mut app, &ctx, size, Vec::new());
         assert!(find(&shapes, "Export 2 videos").is_some());
-        assert!(find(&shapes, "TikTok is 9:16, and your project is 16:9: whatever your clips don't fill will be black.").is_some());
+        assert!(find(&shapes, "TikTok is 9:16, but your project is 16:9. Whatever your clips don't fill will be black.").is_some());
         frame(&mut app, &ctx, size, key(Key::Enter, Modifiers::NONE));
         assert!(!app.export_window.open, "it's out of the way");
         assert_eq!(app.queue.iter().map(|export| export.name.as_str()).collect::<Vec<_>>(), ["Trip", "Trip - TikTok"]);

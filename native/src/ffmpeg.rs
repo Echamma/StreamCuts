@@ -90,6 +90,20 @@ fn followed(command: &mut Command, length: f64, watch: &Watch) -> Result<Ran, St
     })
 }
 
+/// What FFmpeg says went wrong: the last thing it complained about, with which file when it's one it couldn't open.
+pub fn complaint(ran: &Ran) -> Option<String> {
+    let last = ran.complaint()?;
+    let reason = last.strip_prefix("Error opening input files: ");
+    let file = ran.errors.lines().find_map(|line| line.trim().strip_prefix("Error opening input file "));
+    Some(match (file, reason) {
+        (Some(file), Some(reason)) => {
+            let file = Path::new(file.trim_end_matches('.'));
+            format!("{} couldn't be read ({reason})", file.file_name().unwrap_or_default().to_string_lossy())
+        }
+        _ => last.to_owned(),
+    })
+}
+
 /// How many seconds FFmpeg has got through, if that's what this line of its `-progress` says.
 pub fn progress_time(line: &str) -> Option<f64> {
     Some(line.strip_prefix("out_time_us=")?.trim().parse::<f64>().ok()? / 1e6)
@@ -321,7 +335,7 @@ pub fn proxy(path: &Path, length: f64, output: &Path, watch: &Watch) -> Result<(
         if ran.worked {
             std::fs::rename(&partial, output).map_err(|e| format!("Couldn't keep the proxy ({e})."))
         } else {
-            Err(format!("FFmpeg couldn't make a proxy: {}", ran.complaint().unwrap_or("no reason given")))
+            Err(format!("FFmpeg couldn't make a proxy: {}", complaint(&ran).unwrap_or("no reason given".into())))
         }
     });
     if kept.is_err() {
@@ -1231,6 +1245,22 @@ mod tests {
     }
 
     /// Needs FFmpeg on PATH: makes a 2-second clip with sound, then reads it back.
+    #[test]
+    fn a_file_that_cannot_be_read_is_named() {
+        let file = std::env::temp_dir().join(format!("not a video.{}.mp4", new_id()));
+        std::fs::write(&file, "words").unwrap();
+        let run = |path: &Path| Watch::default().run(command(&ffmpeg()).args(["-v", "error", "-i"]).arg(path).args(["-f", "null", "-"]), "", |e| e.to_string(), |_| ());
+        let name = file.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(complaint(&run(&file).unwrap()), Some(format!("{name} couldn't be read (Invalid data found when processing input)")));
+        std::fs::remove_file(file).unwrap();
+        let said = |errors: &str| complaint(&Ran { errors: errors.into(), ..Ran::default() });
+        assert_eq!(said("first
+No space left on device
+
+").as_deref(), Some("No space left on device"));
+        assert_eq!(said(""), None);
+    }
+
     #[test]
     fn loudness_is_measured_where_the_clip_is_in_a_long_file() {
         let dir = std::env::temp_dir().join(format!("streamcuts-loudness-{}", new_id()));

@@ -5,7 +5,7 @@
 //! the parts are joined at the end: see `start`.
 
 use crate::captions;
-use crate::ffmpeg::{command, ffmpeg, is_gif, progress_time};
+use crate::ffmpeg::{command, complaint, ffmpeg, is_gif, progress_time};
 use crate::project::{ExportFormat, MediaKind, Project, TrackKind, new_id};
 use crate::watch::Watch;
 use serde::{Deserialize, Serialize};
@@ -769,7 +769,7 @@ fn run(args: &[String], folder: &Path, watch: &Watch, report: impl Fn(f64)) -> R
             }
         },
     )?;
-    if ran.worked { Ok(()) } else { Err(ran.complaint().unwrap_or("FFmpeg stopped").to_owned()) }
+    if ran.worked { Ok(()) } else { Err(complaint(&ran).unwrap_or("FFmpeg stopped".into())) }
 }
 
 #[cfg(test)]
