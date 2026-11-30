@@ -27,7 +27,8 @@ serde_json = "1.0.154"
 [profile.dev.package."*"]
 opt-level = 2
 
-# Release builds: drop debug symbols and let the linker see across crates, which roughly halves the exe.
+# Release builds: let the linker see across crates and drop debug symbols, which roughly halves the exe. Functions'
+# names stay: without them (strip = true) a crash log (canopy-ui's crash.rs) says <unknown> all the way down.
 [profile.release]
-strip = true
+strip = "debuginfo"
 lto = "thin"
