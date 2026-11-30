@@ -11,6 +11,13 @@ pub const STILL_SECONDS: f64 = 5.0;
 /// The shortest a clip can be trimmed to.
 pub const MIN_CLIP: f64 = 0.1;
 
+/// `value` kept between `low` and `high`, or `keep` when they've crossed, which they do when something has nowhere to
+/// go: a clip already shorter than `MIN_CLIP`, a file whose length isn't known, or rounding. Use it wherever a limit
+/// depends on the project: `f64::clamp` panics on crossed limits, and a panic closes all of Canopy.
+pub(crate) fn within(value: f64, low: f64, high: f64, keep: f64) -> f64 {
+    if low <= high { value.clamp(low, high) } else { keep }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MediaKind {
@@ -2608,9 +2615,11 @@ impl Project {
         // footage before its in point.
         let (left_room, right_room) = (self.source_room(&left).1, self.source_room(&right).0);
         let cut = right.start;
-        let t = t.clamp(
+        let t = within(
+            t,
             (left.start + MIN_CLIP).max(cut - right_room),
             (right.end() - MIN_CLIP).min(cut + left_room),
+            cut,
         );
         if (t - cut).abs() < 1e-9 {
             return false;
@@ -2679,7 +2688,7 @@ impl Project {
         } else {
             previous_end.max(clip.start - clip.source_in / clip.speed)
         };
-        let start = start.clamp(earliest, clip.end() - MIN_CLIP);
+        let start = within(start, earliest, clip.end() - MIN_CLIP, clip.start);
         let delta = start - clip.start;
         let c = &mut self.tracks[at.track].clips[at.index];
         c.start = start;
@@ -2789,7 +2798,7 @@ impl Project {
             .map(|m| (m.max_length() - clip.source_in) / clip.speed)
             .unwrap_or(f64::INFINITY);
         let latest = next_start.min(clip.start + source_left);
-        let end = end.clamp(clip.start + MIN_CLIP, latest);
+        let end = within(end, clip.start + MIN_CLIP, latest, clip.end());
         self.tracks[at.track].clips[at.index].duration = end - clip.start;
         true
     }
@@ -4418,6 +4427,94 @@ mod tests {
         assert!(project.trim_end(&a, 4.0));
         assert!(project.trim_end(&a, 99.0));
         assert_eq!(project.clip(&a).unwrap().end(), 10.0);
+    }
+
+    /// When an edge has nowhere to go, its limits cross: the earliest it can be comes after the latest. `f64::clamp`
+    /// panics on that, and a panic closes all of Canopy. Here that's every edit that trims, on every kind of clip
+    /// that gets there: files of unknown length, pieces shorter than a trim allows, and rounding.
+    #[test]
+    fn an_edge_with_nowhere_to_go_stays_put() {
+        let edits: [(&str, fn(&mut Project, &Clip)); 6] = [
+            ("left edge out", |p, c| { p.trim_start(&c.id, c.start - 1.0); }),
+            ("left edge in", |p, c| { p.trim_start(&c.id, c.start + 0.05); }),
+            ("right edge out", |p, c| { p.trim_end(&c.id, c.end() + 4.0); }),
+            ("right edge in", |p, c| { p.trim_end(&c.id, c.end() - 0.05); }),
+            ("more before", |p, c| { p.extend_start(&c.id, 5.0); }),
+            ("more after", |p, c| { p.extend_end(&c.id, 5.0); }),
+        ];
+        let try_all = |project: &Project, id: &str, case: &str| {
+            let clip = project.clip(id).unwrap().clone();
+            for (edit, run) in edits {
+                let mut edited = project.clone();
+                run(&mut edited, &clip);
+                for track in &edited.tracks {
+                    let mut clips: Vec<&Clip> = track.clips.iter().collect();
+                    clips.sort_by(|a, b| a.start.total_cmp(&b.start));
+                    assert!(
+                        clips.iter().all(|c| c.duration > 0.0 && c.start > -1e-9 && c.source_in > -1e-9),
+                        "{case}, {edit}: {clips:?}"
+                    );
+                    assert!(
+                        clips.windows(2).all(|w| w[0].end() < w[1].start + 1e-6),
+                        "{case}, {edit}: clips overlap"
+                    );
+                }
+            }
+        };
+
+        // Rounding differs from place to place, so each goes in many places.
+        for start in (0..400).map(|i| i as f64 * 0.1) {
+            for (case, kind, length) in [
+                ("a video of unknown length", MediaKind::Video, 0.0),
+                ("sound of unknown length", MediaKind::Audio, 0.0),
+                ("a one-frame video", MediaKind::Video, 0.04),
+            ] {
+                let mut project = Project::new("Test");
+                let id = project.add_media(media(kind, length));
+                let clip = project.place(&id, None, start).unwrap();
+                try_all(&project, &clip, case);
+                // Two of them side by side, and the cut between them rolled.
+                let next = project.place(&id, None, start + MIN_CLIP).unwrap();
+                project.roll(&clip, &next, start + 1.0);
+                try_all(&project, &next, case);
+            }
+            let (mut project, video) = project_with(10.0);
+            let clip = project.place(&video, None, start).unwrap();
+            project.trim_end(&clip, start);
+            assert!((project.clip(&clip).unwrap().duration - MIN_CLIP).abs() < 1e-9);
+            try_all(&project, &clip, "a clip trimmed as short as it goes");
+        }
+
+        // An ordinary video split two frames from either end: shorter than a trim allows.
+        let frames = 2.0 / 30.0;
+        let (mut project, video) = project_with(10.0);
+        let first = project.place(&video, None, 0.0).unwrap();
+        let rest = project.split(&first, frames).unwrap();
+        let last = project.split(&rest, 10.0 - frames).unwrap();
+        for id in [&first, &last] {
+            assert!(project.clip(id).unwrap().duration < MIN_CLIP);
+            try_all(&project, id, "a two-frame piece");
+        }
+        // There's footage to show past the first piece and before the last one, so their cuts still roll.
+        let mut rolled = project.clone();
+        assert!(rolled.roll(&first, &rest, 3.0) && rolled.roll(&rest, &last, 7.0));
+        assert_eq!(rolled.clip(&rest).map(|c| (c.start, c.end())), Some((3.0, 7.0)));
+
+        // With nowhere to go, the edge is where it was.
+        let before = project.clip(&first).unwrap().clone();
+        assert!(project.trim_end(&first, 4.0));
+        assert!(project.trim_start(&first, 0.02));
+        assert_eq!(project.clip(&first), Some(&before));
+        // With room again, the same short piece still grows.
+        project.delete(&[rest.clone()]);
+        assert!(project.trim_end(&first, 4.0));
+        assert_eq!(project.clip(&first).unwrap().end(), 4.0);
+
+        // One frame left behind by a cut (as Codex's cuts make).
+        let (mut project, video) = project_with(10.0);
+        let clip = project.place(&video, None, 0.0).unwrap();
+        assert!(project.remove_range(1.0 / 30.0, 4.0));
+        try_all(&project, &clip, "a frame left by a cut");
     }
 
     #[test]

@@ -1634,7 +1634,7 @@ impl StreamCuts {
             return self.toasts.push("The video is missing: find it in Media first".into());
         }
         let t = if clip.contains(self.playhead) { self.playhead } else { at.unwrap_or(clip.start) };
-        let t = t.clamp(clip.start, clip.end() - 1e-3);
+        let t = crate::project::within(t, clip.start, clip.end() - 1e-3, clip.start);
         let source_at = clip.source_time(t).clamp(0.0, (media.duration - 1e-3).max(0.0));
         let stem = media.path.file_stem().map_or_else(|| "Frame".into(), |s| s.to_string_lossy().into_owned());
         let whole = source_at.floor() as u64;

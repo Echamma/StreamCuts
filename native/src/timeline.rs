@@ -3,7 +3,7 @@
 
 use crate::filmstrip::Strip;
 use crate::keys::{self, Cmd};
-use crate::project::{Clip, History, Landing, MediaKind, Project, TrackKind};
+use crate::project::{Clip, History, Landing, MediaKind, Project, TrackKind, within};
 use crate::waveform::Waveform;
 use canopy_ui::{DraggedFiles, Icon, SharedFile, color, font, icon_button};
 use egui::{
@@ -751,7 +751,7 @@ impl Timeline {
                     self.selection = vec![clip.id.clone()];
                 }
                 if let Some(p) = response.interact_pointer_pos() {
-                    self.menu_at = t_of(p.x).clamp(real_start, real_start + clip.duration - 1e-3);
+                    self.menu_at = within(t_of(p.x), real_start, real_start + clip.duration - 1e-3, real_start);
                 }
             }
             let facts = MenuFacts {
@@ -1018,7 +1018,7 @@ impl Timeline {
                             let dt = dt.max(-start);
                             (title.start, title.end) = (start + dt, end + dt);
                         }
-                        Grab::Start => title.start = (start + dt).clamp(0.0, end - SHORTEST),
+                        Grab::Start => title.start = within(start + dt, 0.0, end - SHORTEST, start),
                         Grab::End => title.end = (end + dt).max(start + SHORTEST),
                     }
                     output.changed = true;
@@ -1193,7 +1193,7 @@ impl Timeline {
                             let dt = dt.max(-start);
                             (blur.start, blur.end) = (start + dt, end + dt);
                         }
-                        Grab::Start => blur.start = (start + dt).clamp(0.0, end - SHORTEST),
+                        Grab::Start => blur.start = within(start + dt, 0.0, end - SHORTEST, start),
                         Grab::End => blur.end = (end + dt).max(start + SHORTEST),
                     }
                     output.changed = true;
@@ -1786,6 +1786,75 @@ mod tests {
         // One undo per drag.
         assert!(bench.history.undo(&mut bench.project));
         assert_eq!(span(&bench), (3.0, 7.0));
+    }
+
+    /// Takes hold of `time` on row `row` at the closest zoom, pulls by `by` pixels and lets go.
+    fn pull(bench: &mut Bench, row: f32, time: f64, nudge: f32, by: f32) {
+        bench.timeline.pps = 600.0;
+        bench.frame(Vec::new());
+        let from = pos2(
+            bench.area.left() + HEADER + time as f32 * 600.0 + nudge,
+            bench.area.top() + RULER + row * ROW + ROW / 2.0,
+        );
+        bench.frame(vec![Event::PointerMoved(from)]);
+        bench.press(from, true);
+        for i in 1..=4 {
+            bench.frame(vec![Event::PointerMoved(from + vec2(by * i as f32 / 4.0, 0.0))]);
+        }
+        bench.press(from + vec2(by, 0.0), false);
+        bench.frame(Vec::new());
+    }
+
+    /// The drags that closed all of Canopy: the edges of a clip with nowhere to go (an SVG, when it was taken for a
+    /// video of no length, or a piece split two frames long).
+    #[test]
+    fn pulling_the_edges_of_a_clip_with_nowhere_to_go_leaves_it() {
+        let span = |bench: &Bench, id: &str| {
+            let clip = bench.project.clip(id).unwrap();
+            (clip.start, clip.duration)
+        };
+        let mut bench = Bench::new();
+        let frames = 2.0 / 30.0;
+        let short = bench.clips[0].clone();
+        bench.project.split(&short, frames).unwrap();
+        let before = span(&bench, &short);
+        pull(&mut bench, 0.0, frames, -2.0, 200.0);
+        pull(&mut bench, 0.0, 0.0, 2.0, 20.0);
+        assert_eq!(span(&bench, &short), before);
+
+        let mut bench = Bench::new();
+        let unknown = bench.project.add_media(Media {
+            id: "unknown".into(),
+            path: PathBuf::from("C:/missing.svg"),
+            duration: 0.0,
+            ..bench.project.media(&bench.footage).unwrap().clone()
+        });
+        bench.project.delete(&bench.clips.clone());
+        let clip = bench.project.place(&unknown, Some(0), 0.0).unwrap();
+        let before = span(&bench, &clip);
+        pull(&mut bench, 0.0, before.1, -2.0, 200.0);
+        assert_eq!(span(&bench, &clip), before);
+    }
+
+    /// A cut can leave a title or a blur shorter than a drag allows, right at the start of the timeline.
+    #[test]
+    fn pulling_the_left_edge_of_a_very_short_title_or_blur_leaves_it() {
+        let mut bench = Bench::new();
+        bench.project.add_title(0.0);
+        bench.project.add_blur(0.0, 3.0, None);
+        assert!(bench.project.remove_range(0.06, 3.5));
+        let spans = |bench: &Bench| {
+            let (title, blur) = (&bench.project.titles[0], &bench.project.blurs[0]);
+            [(title.start, title.end), (blur.start, blur.end)]
+        };
+        assert_eq!(spans(&bench), [(0.0, 0.06); 2], "what the cut left");
+        let first_text = (bench.project.tracks.len() + 1) as f32;
+        pull(&mut bench, first_text - 0.2, 0.0, 2.0, 20.0);
+        pull(&mut bench, first_text + 0.8, 0.0, 2.0, 20.0);
+        assert_eq!(spans(&bench), [(0.0, 0.06); 2]);
+        // Their right edges still make them longer.
+        pull(&mut bench, first_text - 0.2, 0.06, -2.0, 600.0);
+        assert!((spans(&bench)[0].1 - 1.06).abs() < 0.01, "{:?}", spans(&bench));
     }
 
     #[test]
