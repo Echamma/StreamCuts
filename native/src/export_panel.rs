@@ -314,7 +314,7 @@ mod tests {
 
     #[test]
     fn exporting_closes_the_window_and_gets_going() {
-        let dir = std::env::temp_dir().join(format!("streamcuts-export-window-{}", crate::project::new_id()));
+        let dir = std::env::temp_dir().join(format!("streamcuts-window-{}", crate::project::new_id()));
         std::fs::create_dir_all(&dir).unwrap();
         let place = Place { space: None, projects_dir: dir.join("projects"), data_dir: dir.join("data"), exports_dir: dir.join("exports") };
         let ctx = egui::Context::default();
@@ -377,7 +377,7 @@ mod tests {
 
     #[test]
     fn its_buttons_can_be_reached_in_a_small_pane() {
-        let dir = std::env::temp_dir().join(format!("streamcuts-export-small-{}", crate::project::new_id()));
+        let dir = std::env::temp_dir().join(format!("streamcuts-small-window-{}", crate::project::new_id()));
         let place = Place { space: None, projects_dir: dir.join("projects"), data_dir: dir.join("data"), exports_dir: dir.join("exports") };
         let ctx = egui::Context::default();
         canopy_ui::install(&ctx);

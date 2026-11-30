@@ -420,3 +420,48 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+#[cfg(test)]
+mod live {
+    use super::*;
+    use crate::watch::STOPPED;
+
+    /// Listens to the recording named by STREAMCUTS_SPEECH_CHECK with the real speech models, for Codex and for
+    /// captions, then stops while a model loads. Run with --ignored --nocapture.
+    #[test]
+    #[ignore]
+    fn a_real_recording_is_heard_and_can_be_stopped() {
+        let file = PathBuf::from(std::env::var("STREAMCUTS_SPEECH_CHECK").expect("STREAMCUTS_SPEECH_CHECK"));
+        let length = ffmpeg::probe(&file).unwrap().duration;
+        let dir = std::env::temp_dir().join(format!("streamcuts-heard-{}", crate::project::new_id()));
+        let needed = [(file.clone(), vec![(0.0, length)])];
+        let watch = Watch::default();
+        transcribe(&dir, &needed, false, &watch).unwrap();
+        let words: Vec<String> = heard(&dir, &file).words.into_iter().map(|word| word.text).collect();
+        println!("{:?}\n{}", watch.step(), words.join(" "));
+        assert!(!words.is_empty() && to_do(&dir, &needed, false) == 0.0);
+        assert!(watch.step().text.starts_with("Listening") && watch.step().progress == Some(1.0));
+
+        let speech = transcribe::Speech { clip: "c".into(), media_id: "m".into(), path: file.clone(), from: 1.0, length: length - 1.0 };
+        let said = transcribe::listen(&speech, &Watch::default()).unwrap();
+        println!("{said:#?}");
+        assert!(!said.is_empty() && said.iter().all(|line| line.start >= 1.0 && line.end <= length && !line.words.is_empty()));
+
+        let watch = Watch::default();
+        let stopper = watch.clone();
+        let stopping = std::thread::spawn(move || {
+            while stopper.step().text != "Loading the speech model" {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(700));
+            stopper.stop();
+            std::time::Instant::now()
+        });
+        assert_eq!(transcribe(&dir, &needed, true, &watch).unwrap_err(), STOPPED);
+        let took = stopping.join().unwrap().elapsed();
+        println!("stopped in {took:?}");
+        assert!(took < std::time::Duration::from_secs(5));
+        assert_eq!(heard(&dir, &file).words.len(), words.len(), "what was known still is");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
